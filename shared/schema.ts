@@ -414,3 +414,134 @@ export const insertLeadsSwotAnalysisSchema = createInsertSchema(leadsSwotAnalyse
 
 export type LeadsSwotAnalysis = typeof leadsSwotAnalyses.$inferSelect;
 export type InsertLeadsSwotAnalysis = z.infer<typeof insertLeadsSwotAnalysisSchema>;
+
+// ============================================
+// VIDEO Q&A / ASK-A-VIDEO CHAT FEATURE
+// ============================================
+
+// Q&A message type for video conversations
+export const videoQAMessageSchema = z.object({
+  role: z.enum(["user", "assistant"]),
+  content: z.string(),
+  timestamp: z.string().optional(),
+  citations: z.array(z.object({
+    startTime: z.number(),
+    endTime: z.number(),
+    text: z.string(),
+  })).optional(),
+});
+
+export type VideoQAMessage = z.infer<typeof videoQAMessageSchema>;
+
+// Video conversations table - stores Q&A sessions for specific videos
+export const videoConversations = pgTable("video_conversations", {
+  id: serial("id").primaryKey(),
+  videoId: integer("video_id").references(() => videos.id).notNull(),
+  userId: varchar("user_id").references(() => users.id).notNull(),
+  title: text("title"), // Auto-generated from first question
+  messages: jsonb("messages").$type<VideoQAMessage[]>().default([]),
+  isActive: boolean("is_active").default(true),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export const insertVideoConversationSchema = createInsertSchema(videoConversations).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true
+});
+
+export type VideoConversation = typeof videoConversations.$inferSelect;
+export type InsertVideoConversation = z.infer<typeof insertVideoConversationSchema>;
+
+// ============================================
+// VIDEO PUBLISH SCHEDULING FEATURE
+// ============================================
+
+// Publish schedules table
+export const publishSchedules = pgTable("publish_schedules", {
+  id: serial("id").primaryKey(),
+  videoId: integer("video_id").references(() => videos.id).notNull(),
+  userId: varchar("user_id").references(() => users.id).notNull(),
+  channelId: text("channel_id"), // YouTube channel ID
+  platform: text("platform", { enum: ["youtube", "tiktok", "instagram", "linkedin"] }).default("youtube").notNull(),
+  scheduledFor: timestamp("scheduled_for").notNull(),
+  privacyStatus: text("privacy_status", { enum: ["public", "private", "unlisted"] }).default("public"),
+  status: text("status", {
+    enum: ["scheduled", "publishing", "published", "failed", "cancelled"]
+  }).default("scheduled").notNull(),
+  errorMessage: text("error_message"),
+  publishedAt: timestamp("published_at"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export const insertPublishScheduleSchema = createInsertSchema(publishSchedules).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+  publishedAt: true
+});
+
+export type PublishSchedule = typeof publishSchedules.$inferSelect;
+export type InsertPublishSchedule = z.infer<typeof insertPublishScheduleSchema>;
+
+// ============================================
+// MULTI-PLATFORM PUBLISHING SETTINGS
+// ============================================
+
+// Platform-specific video metadata
+export const platformMetadata = pgTable("platform_metadata", {
+  id: serial("id").primaryKey(),
+  videoId: integer("video_id").references(() => videos.id).notNull(),
+  platform: text("platform", { enum: ["youtube", "tiktok", "instagram", "linkedin"] }).notNull(),
+  title: text("title"), // Platform-specific title (TikTok has different limits)
+  description: text("description"), // Platform-specific description
+  hashtags: text("hashtags"), // Platform-specific hashtags
+  aspectRatio: text("aspect_ratio", { enum: ["16:9", "9:16", "1:1", "4:5"] }).default("16:9"),
+  thumbnailUrl: text("thumbnail_url"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export const insertPlatformMetadataSchema = createInsertSchema(platformMetadata).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true
+});
+
+export type PlatformMetadata = typeof platformMetadata.$inferSelect;
+export type InsertPlatformMetadata = z.infer<typeof insertPlatformMetadataSchema>;
+
+// ============================================
+// CLIP FILE GENERATION
+// ============================================
+
+// Generated clip files table
+export const clipFiles = pgTable("clip_files", {
+  id: serial("id").primaryKey(),
+  clipId: integer("clip_id").references(() => videos.id).notNull(), // References the clip video entry
+  parentVideoId: integer("parent_video_id").references(() => videos.id).notNull(),
+  filePath: text("file_path"), // Path to generated clip file
+  fileSize: integer("file_size"), // File size in bytes
+  format: text("format", { enum: ["mp4", "webm", "mov"] }).default("mp4"),
+  resolution: text("resolution", { enum: ["1080p", "720p", "480p", "shorts"] }).default("1080p"),
+  aspectRatio: text("aspect_ratio", { enum: ["16:9", "9:16", "1:1"] }).default("16:9"),
+  status: text("status", {
+    enum: ["pending", "processing", "completed", "failed"]
+  }).default("pending").notNull(),
+  errorMessage: text("error_message"),
+  processingStartedAt: timestamp("processing_started_at"),
+  completedAt: timestamp("completed_at"),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
+export const insertClipFileSchema = createInsertSchema(clipFiles).omit({
+  id: true,
+  createdAt: true,
+  completedAt: true,
+  processingStartedAt: true
+});
+
+export type ClipFile = typeof clipFiles.$inferSelect;
+export type InsertClipFile = z.infer<typeof insertClipFileSchema>;

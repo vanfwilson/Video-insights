@@ -26,6 +26,7 @@ import SwotAnalysisPage from "@/pages/SwotAnalysisPage";
 import SemanticSearch from "@/pages/SemanticSearch";
 import ClipReview from "@/pages/ClipReview";
 import VideoWorkflow from "@/pages/VideoWorkflow";
+import VideoChat from "@/pages/VideoChat";
 
 type UserRole = "superadmin" | "admin" | "creative" | "search" | "pickone" | undefined;
 
@@ -147,6 +148,9 @@ function Router() {
         </Route>
         <Route path="/videos/:id/clips">
           {() => <RouteGuard component={ClipReview} path="/videos/:id/clips" />}
+        </Route>
+        <Route path="/videos/:id/chat">
+          {() => <RouteGuard component={VideoChat} path="/videos/:id/chat" />}
         </Route>
         <Route path="/profile">
           <ComingSoonPage />

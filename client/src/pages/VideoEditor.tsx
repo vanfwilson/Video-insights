@@ -15,10 +15,10 @@ import {
 import { useAuth } from "@/hooks/use-auth";
 import { StatusBadge } from "@/components/StatusBadge";
 import { useToast } from "@/hooks/use-toast";
-import { 
-  Loader2, Wand2, Youtube, Save, ArrowLeft, Image as ImageIcon, 
+import {
+  Loader2, Wand2, Youtube, Save, ArrowLeft, Image as ImageIcon,
   Lock, Globe, EyeOff, CheckCircle2, RefreshCw, Scissors, Sparkles, Clock,
-  Shield, AlertTriangle
+  Shield, AlertTriangle, MessageSquare
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
@@ -241,6 +241,18 @@ export default function VideoEditor() {
               Save Draft
             </button>
             
+            {/* Ask Video button - always available if transcript exists */}
+            {video.transcript && (
+              <Button
+                variant="outline"
+                onClick={() => setLocation(`/videos/${id}/chat`)}
+                data-testid="button-ask-video"
+              >
+                <MessageSquare className="w-4 h-4 mr-2" />
+                Ask Video
+              </Button>
+            )}
+
             {video.youtubeUrl ? (
               <div className="flex items-center gap-2">
                 <Button
@@ -251,9 +263,9 @@ export default function VideoEditor() {
                   <Scissors className="w-4 h-4 mr-2" />
                   Clip Studio
                 </Button>
-                <a 
-                  href={video.youtubeUrl} 
-                  target="_blank" 
+                <a
+                  href={video.youtubeUrl}
+                  target="_blank"
                   rel="noreferrer"
                   className="flex items-center gap-2 bg-red-600 hover:bg-red-700 text-white px-5 py-2 rounded-lg text-sm font-bold shadow-sm transition-all"
                   data-testid="link-youtube"

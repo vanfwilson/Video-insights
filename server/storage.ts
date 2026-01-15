@@ -1,5 +1,5 @@
 import { db } from "./db";
-import { 
+import {
   videos, type InsertVideo, type Video,
   users, type User, type UpsertUser, type UserRole,
   youtubeChannels, type YoutubeChannel, type InsertYoutubeChannel,
@@ -17,9 +17,14 @@ import {
   clientBusinesses, type ClientBusiness, type InsertClientBusiness,
   leadSearches, type LeadSearch, type InsertLeadSearch,
   leads, type Lead, type InsertLead,
-  leadsSwotAnalyses, type LeadsSwotAnalysis, type InsertLeadsSwotAnalysis
+  leadsSwotAnalyses, type LeadsSwotAnalysis, type InsertLeadsSwotAnalysis,
+  // New video features
+  videoConversations, type VideoConversation, type InsertVideoConversation, type VideoQAMessage,
+  publishSchedules, type PublishSchedule, type InsertPublishSchedule,
+  platformMetadata, type PlatformMetadata, type InsertPlatformMetadata,
+  clipFiles, type ClipFile, type InsertClipFile
 } from "@shared/schema";
-import { eq, and, desc, isNotNull } from "drizzle-orm";
+import { eq, and, desc, isNotNull, lte, gte } from "drizzle-orm";
 
 export interface IStorage {
   // Video operations
@@ -111,6 +116,35 @@ export interface IStorage {
   // Clip operations
   getClipsForVideo(parentVideoId: number, userId: string): Promise<Video[]>;
   getAllVideos(): Promise<Video[]>;
+
+  // Video Q&A / Conversation operations
+  createVideoConversation(data: InsertVideoConversation): Promise<VideoConversation>;
+  getVideoConversation(id: number): Promise<VideoConversation | undefined>;
+  getVideoConversations(videoId: number, userId: string): Promise<VideoConversation[]>;
+  updateVideoConversation(id: number, updates: Partial<InsertVideoConversation>): Promise<VideoConversation>;
+  deleteVideoConversation(id: number): Promise<void>;
+
+  // Publish schedule operations
+  createPublishSchedule(data: InsertPublishSchedule): Promise<PublishSchedule>;
+  getPublishSchedule(id: number): Promise<PublishSchedule | undefined>;
+  getPublishSchedulesByVideo(videoId: number): Promise<PublishSchedule[]>;
+  getPublishSchedulesByUser(userId: string): Promise<PublishSchedule[]>;
+  getPendingSchedules(): Promise<PublishSchedule[]>;
+  updatePublishSchedule(id: number, updates: Partial<InsertPublishSchedule>): Promise<PublishSchedule>;
+  cancelPublishSchedule(id: number): Promise<void>;
+
+  // Platform metadata operations
+  createPlatformMetadata(data: InsertPlatformMetadata): Promise<PlatformMetadata>;
+  getPlatformMetadata(videoId: number, platform: string): Promise<PlatformMetadata | undefined>;
+  getAllPlatformMetadata(videoId: number): Promise<PlatformMetadata[]>;
+  updatePlatformMetadata(id: number, updates: Partial<InsertPlatformMetadata>): Promise<PlatformMetadata>;
+
+  // Clip file operations
+  createClipFile(data: InsertClipFile): Promise<ClipFile>;
+  getClipFile(id: number): Promise<ClipFile | undefined>;
+  getClipFileByClipId(clipId: number): Promise<ClipFile | undefined>;
+  updateClipFile(id: number, updates: Partial<InsertClipFile>): Promise<ClipFile>;
+  getPendingClipFiles(): Promise<ClipFile[]>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -656,6 +690,146 @@ export class DatabaseStorage implements IStorage {
   
   async getAllVideos(): Promise<Video[]> {
     return db.select().from(videos).orderBy(desc(videos.createdAt));
+  }
+
+  // Video Q&A / Conversation operations
+  async createVideoConversation(data: InsertVideoConversation): Promise<VideoConversation> {
+    const [conversation] = await db.insert(videoConversations).values(data).returning();
+    return conversation;
+  }
+
+  async getVideoConversation(id: number): Promise<VideoConversation | undefined> {
+    const [conversation] = await db.select().from(videoConversations).where(eq(videoConversations.id, id));
+    return conversation;
+  }
+
+  async getVideoConversations(videoId: number, userId: string): Promise<VideoConversation[]> {
+    return db.select().from(videoConversations)
+      .where(and(
+        eq(videoConversations.videoId, videoId),
+        eq(videoConversations.userId, userId)
+      ))
+      .orderBy(desc(videoConversations.updatedAt));
+  }
+
+  async updateVideoConversation(id: number, updates: Partial<InsertVideoConversation>): Promise<VideoConversation> {
+    const [updated] = await db.update(videoConversations)
+      .set({ ...updates, updatedAt: new Date() })
+      .where(eq(videoConversations.id, id))
+      .returning();
+    return updated;
+  }
+
+  async deleteVideoConversation(id: number): Promise<void> {
+    await db.delete(videoConversations).where(eq(videoConversations.id, id));
+  }
+
+  // Publish schedule operations
+  async createPublishSchedule(data: InsertPublishSchedule): Promise<PublishSchedule> {
+    const [schedule] = await db.insert(publishSchedules).values(data).returning();
+    return schedule;
+  }
+
+  async getPublishSchedule(id: number): Promise<PublishSchedule | undefined> {
+    const [schedule] = await db.select().from(publishSchedules).where(eq(publishSchedules.id, id));
+    return schedule;
+  }
+
+  async getPublishSchedulesByVideo(videoId: number): Promise<PublishSchedule[]> {
+    return db.select().from(publishSchedules)
+      .where(eq(publishSchedules.videoId, videoId))
+      .orderBy(desc(publishSchedules.scheduledFor));
+  }
+
+  async getPublishSchedulesByUser(userId: string): Promise<PublishSchedule[]> {
+    return db.select().from(publishSchedules)
+      .where(eq(publishSchedules.userId, userId))
+      .orderBy(desc(publishSchedules.scheduledFor));
+  }
+
+  async getPendingSchedules(): Promise<PublishSchedule[]> {
+    const now = new Date();
+    return db.select().from(publishSchedules)
+      .where(and(
+        eq(publishSchedules.status, 'scheduled'),
+        lte(publishSchedules.scheduledFor, now)
+      ))
+      .orderBy(publishSchedules.scheduledFor);
+  }
+
+  async updatePublishSchedule(id: number, updates: Partial<InsertPublishSchedule>): Promise<PublishSchedule> {
+    const [updated] = await db.update(publishSchedules)
+      .set({ ...updates, updatedAt: new Date() })
+      .where(eq(publishSchedules.id, id))
+      .returning();
+    return updated;
+  }
+
+  async cancelPublishSchedule(id: number): Promise<void> {
+    await db.update(publishSchedules)
+      .set({ status: 'cancelled', updatedAt: new Date() })
+      .where(eq(publishSchedules.id, id));
+  }
+
+  // Platform metadata operations
+  async createPlatformMetadata(data: InsertPlatformMetadata): Promise<PlatformMetadata> {
+    const [metadata] = await db.insert(platformMetadata).values(data).returning();
+    return metadata;
+  }
+
+  async getPlatformMetadata(videoId: number, platform: string): Promise<PlatformMetadata | undefined> {
+    const [metadata] = await db.select().from(platformMetadata)
+      .where(and(
+        eq(platformMetadata.videoId, videoId),
+        eq(platformMetadata.platform, platform as any)
+      ));
+    return metadata;
+  }
+
+  async getAllPlatformMetadata(videoId: number): Promise<PlatformMetadata[]> {
+    return db.select().from(platformMetadata)
+      .where(eq(platformMetadata.videoId, videoId));
+  }
+
+  async updatePlatformMetadata(id: number, updates: Partial<InsertPlatformMetadata>): Promise<PlatformMetadata> {
+    const [updated] = await db.update(platformMetadata)
+      .set({ ...updates, updatedAt: new Date() })
+      .where(eq(platformMetadata.id, id))
+      .returning();
+    return updated;
+  }
+
+  // Clip file operations
+  async createClipFile(data: InsertClipFile): Promise<ClipFile> {
+    const [file] = await db.insert(clipFiles).values(data).returning();
+    return file;
+  }
+
+  async getClipFile(id: number): Promise<ClipFile | undefined> {
+    const [file] = await db.select().from(clipFiles).where(eq(clipFiles.id, id));
+    return file;
+  }
+
+  async getClipFileByClipId(clipId: number): Promise<ClipFile | undefined> {
+    const [file] = await db.select().from(clipFiles)
+      .where(eq(clipFiles.clipId, clipId))
+      .orderBy(desc(clipFiles.createdAt))
+      .limit(1);
+    return file;
+  }
+
+  async updateClipFile(id: number, updates: Partial<InsertClipFile>): Promise<ClipFile> {
+    const [updated] = await db.update(clipFiles)
+      .set(updates)
+      .where(eq(clipFiles.id, id))
+      .returning();
+    return updated;
+  }
+
+  async getPendingClipFiles(): Promise<ClipFile[]> {
+    return db.select().from(clipFiles)
+      .where(eq(clipFiles.status, 'pending'))
+      .orderBy(clipFiles.createdAt);
   }
 }
 

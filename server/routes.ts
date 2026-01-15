@@ -2171,6 +2171,598 @@ Analyze this video's relevance to the user's question.`
     }
   });
 
+  // ========== VIDEO Q&A / ASK-A-VIDEO ROUTES ==========
+
+  // Start a new conversation about a video
+  app.post('/api/videos/:id/conversations', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const videoId = Number(req.params.id);
+      const video = await storage.getVideo(videoId);
+      if (!video) return res.status(404).json({ message: "Video not found" });
+      if (video.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      const conversation = await storage.createVideoConversation({
+        videoId,
+        userId,
+        title: null,
+        messages: [],
+        isActive: true
+      });
+
+      res.status(201).json(conversation);
+    } catch (error: any) {
+      console.error("Error creating conversation:", error);
+      res.status(500).json({ message: error.message || "Failed to create conversation" });
+    }
+  });
+
+  // Get all conversations for a video
+  app.get('/api/videos/:id/conversations', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const videoId = Number(req.params.id);
+      const video = await storage.getVideo(videoId);
+      if (!video) return res.status(404).json({ message: "Video not found" });
+      if (video.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      const conversations = await storage.getVideoConversations(videoId, userId);
+      res.json(conversations);
+    } catch (error: any) {
+      console.error("Error fetching conversations:", error);
+      res.status(500).json({ message: "Failed to fetch conversations" });
+    }
+  });
+
+  // Send a message in a video conversation (Ask-a-Video Q&A)
+  app.post('/api/videos/:id/conversations/:conversationId/message', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const videoId = Number(req.params.id);
+      const conversationId = Number(req.params.conversationId);
+      const { message } = req.body;
+
+      if (!message || typeof message !== 'string') {
+        return res.status(400).json({ message: "Message is required" });
+      }
+
+      const video = await storage.getVideo(videoId);
+      if (!video) return res.status(404).json({ message: "Video not found" });
+      if (video.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      const conversation = await storage.getVideoConversation(conversationId);
+      if (!conversation) return res.status(404).json({ message: "Conversation not found" });
+      if (conversation.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      if (!video.transcript) {
+        return res.status(400).json({ message: "Video must have a transcript for Q&A" });
+      }
+
+      // Add user message to conversation
+      const messages = [...(conversation.messages || [])];
+      messages.push({
+        role: "user" as const,
+        content: message,
+        timestamp: new Date().toISOString()
+      });
+
+      // Build context from previous messages
+      const messageHistory = messages.slice(-10).map(m => ({
+        role: m.role as "user" | "assistant",
+        content: m.content
+      }));
+
+      // Use OpenAI to answer the question based on transcript
+      const systemPrompt = `You are an AI assistant that answers questions about video content. You have access to the video's transcript and should answer questions based ONLY on what is discussed in the video.
+
+When answering:
+1. Quote relevant parts of the transcript when helpful
+2. Provide specific timestamps when referencing content (use format like "at 2:30" or "around 5 minutes in")
+3. If the question can't be answered from the transcript, say so clearly
+4. Be concise but thorough
+
+VIDEO TITLE: ${video.title || video.originalFilename}
+
+TRANSCRIPT:
+${video.transcript.substring(0, 15000)}`;
+
+      const completion = await openaiClient.chat.completions.create({
+        model: "gpt-4o",
+        messages: [
+          { role: "system", content: systemPrompt },
+          ...messageHistory
+        ],
+        response_format: { type: "json_object" },
+        max_tokens: 1500
+      });
+
+      const responseContent = completion.choices[0]?.message?.content || "{}";
+      let parsed;
+      try {
+        parsed = JSON.parse(responseContent);
+      } catch {
+        // If not JSON, treat as plain text response
+        parsed = { answer: responseContent, citations: [] };
+      }
+
+      const answer = parsed.answer || parsed.response || responseContent;
+      const citations = parsed.citations || [];
+
+      // Add assistant response
+      messages.push({
+        role: "assistant" as const,
+        content: answer,
+        timestamp: new Date().toISOString(),
+        citations
+      });
+
+      // Generate title from first question if not set
+      let title = conversation.title;
+      if (!title && messages.length >= 2) {
+        title = message.length > 50 ? message.substring(0, 47) + "..." : message;
+      }
+
+      await storage.updateVideoConversation(conversationId, { messages, title });
+
+      res.json({
+        answer,
+        citations,
+        conversationId,
+        messageCount: messages.length
+      });
+    } catch (error: any) {
+      console.error("Error in video Q&A:", error);
+      res.status(500).json({ message: error.message || "Failed to process question" });
+    }
+  });
+
+  // Delete a conversation
+  app.delete('/api/videos/:id/conversations/:conversationId', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const conversationId = Number(req.params.conversationId);
+      const conversation = await storage.getVideoConversation(conversationId);
+      if (!conversation) return res.status(404).json({ message: "Conversation not found" });
+      if (conversation.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      await storage.deleteVideoConversation(conversationId);
+      res.json({ success: true });
+    } catch (error: any) {
+      console.error("Error deleting conversation:", error);
+      res.status(500).json({ message: "Failed to delete conversation" });
+    }
+  });
+
+  // ========== PUBLISH SCHEDULING ROUTES ==========
+
+  // Schedule a video for future publishing
+  app.post('/api/videos/:id/schedule', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const videoId = Number(req.params.id);
+      const { scheduledFor, platform, channelId, privacyStatus } = req.body;
+
+      if (!scheduledFor) {
+        return res.status(400).json({ message: "scheduledFor is required" });
+      }
+
+      const video = await storage.getVideo(videoId);
+      if (!video) return res.status(404).json({ message: "Video not found" });
+      if (video.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      // Check user role
+      const user = await getUserFromDb(userId);
+      const userRole = user?.role || 'search';
+      if (!['superadmin', 'admin', 'creative'].includes(userRole)) {
+        return res.status(403).json({ message: "You do not have permission to schedule publishing" });
+      }
+
+      const scheduledDate = new Date(scheduledFor);
+      if (scheduledDate <= new Date()) {
+        return res.status(400).json({ message: "Scheduled time must be in the future" });
+      }
+
+      const schedule = await storage.createPublishSchedule({
+        videoId,
+        userId,
+        scheduledFor: scheduledDate,
+        platform: platform || "youtube",
+        channelId: channelId || null,
+        privacyStatus: privacyStatus || "public",
+        status: "scheduled"
+      });
+
+      console.log(`[Schedule] Video ${videoId} scheduled for ${scheduledDate.toISOString()} on ${platform || 'youtube'}`);
+      res.status(201).json(schedule);
+    } catch (error: any) {
+      console.error("Error scheduling publish:", error);
+      res.status(500).json({ message: error.message || "Failed to schedule" });
+    }
+  });
+
+  // Get schedules for a video
+  app.get('/api/videos/:id/schedules', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const videoId = Number(req.params.id);
+      const video = await storage.getVideo(videoId);
+      if (!video) return res.status(404).json({ message: "Video not found" });
+      if (video.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      const schedules = await storage.getPublishSchedulesByVideo(videoId);
+      res.json(schedules);
+    } catch (error: any) {
+      console.error("Error fetching schedules:", error);
+      res.status(500).json({ message: "Failed to fetch schedules" });
+    }
+  });
+
+  // Get all scheduled publishes for the user
+  app.get('/api/publish-schedules', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const schedules = await storage.getPublishSchedulesByUser(userId);
+      res.json(schedules);
+    } catch (error: any) {
+      console.error("Error fetching user schedules:", error);
+      res.status(500).json({ message: "Failed to fetch schedules" });
+    }
+  });
+
+  // Cancel a scheduled publish
+  app.delete('/api/publish-schedules/:id', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const scheduleId = Number(req.params.id);
+      const schedule = await storage.getPublishSchedule(scheduleId);
+      if (!schedule) return res.status(404).json({ message: "Schedule not found" });
+      if (schedule.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      if (schedule.status !== 'scheduled') {
+        return res.status(400).json({ message: "Only scheduled items can be cancelled" });
+      }
+
+      await storage.cancelPublishSchedule(scheduleId);
+      res.json({ success: true });
+    } catch (error: any) {
+      console.error("Error cancelling schedule:", error);
+      res.status(500).json({ message: "Failed to cancel schedule" });
+    }
+  });
+
+  // ========== PLATFORM METADATA ROUTES ==========
+
+  // Generate platform-specific metadata
+  app.post('/api/videos/:id/platform-metadata', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const videoId = Number(req.params.id);
+      const { platform } = req.body;
+
+      if (!platform || !['youtube', 'tiktok', 'instagram', 'linkedin'].includes(platform)) {
+        return res.status(400).json({ message: "Valid platform is required" });
+      }
+
+      const video = await storage.getVideo(videoId);
+      if (!video) return res.status(404).json({ message: "Video not found" });
+      if (video.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      // Platform-specific limits and formats
+      const platformLimits: Record<string, { titleLimit: number; descLimit: number; aspectRatio: string }> = {
+        youtube: { titleLimit: 100, descLimit: 5000, aspectRatio: "16:9" },
+        tiktok: { titleLimit: 150, descLimit: 2200, aspectRatio: "9:16" },
+        instagram: { titleLimit: 100, descLimit: 2200, aspectRatio: "9:16" },
+        linkedin: { titleLimit: 200, descLimit: 3000, aspectRatio: "16:9" }
+      };
+
+      const limits = platformLimits[platform];
+
+      // Use AI to generate platform-optimized metadata
+      const prompt = `Generate optimized ${platform.toUpperCase()} metadata for this video.
+
+Original Title: ${video.title || video.originalFilename}
+Original Description: ${video.description || 'No description'}
+Original Tags: ${video.tags || 'None'}
+
+Requirements for ${platform.toUpperCase()}:
+- Title must be under ${limits.titleLimit} characters
+- Description must be under ${limits.descLimit} characters
+- ${platform === 'tiktok' || platform === 'instagram' ? 'Use trending hashtags and casual tone' : 'Use professional tone'}
+- ${platform === 'tiktok' ? 'Add hook in first line, use emojis' : ''}
+- ${platform === 'linkedin' ? 'Focus on professional value and insights' : ''}
+
+Respond with JSON: { "title": "...", "description": "...", "hashtags": "..." }`;
+
+      const completion = await openaiClient.chat.completions.create({
+        model: "gpt-4o",
+        messages: [{ role: "user", content: prompt }],
+        response_format: { type: "json_object" },
+        max_tokens: 500
+      });
+
+      const content = completion.choices[0]?.message?.content || "{}";
+      let parsed;
+      try {
+        parsed = JSON.parse(content);
+      } catch {
+        return res.status(500).json({ message: "Failed to generate metadata" });
+      }
+
+      // Check if metadata already exists
+      const existing = await storage.getPlatformMetadata(videoId, platform);
+      let metadata;
+      if (existing) {
+        metadata = await storage.updatePlatformMetadata(existing.id, {
+          title: parsed.title,
+          description: parsed.description,
+          hashtags: parsed.hashtags,
+          aspectRatio: limits.aspectRatio as any
+        });
+      } else {
+        metadata = await storage.createPlatformMetadata({
+          videoId,
+          platform: platform as any,
+          title: parsed.title,
+          description: parsed.description,
+          hashtags: parsed.hashtags,
+          aspectRatio: limits.aspectRatio as any
+        });
+      }
+
+      res.json(metadata);
+    } catch (error: any) {
+      console.error("Error generating platform metadata:", error);
+      res.status(500).json({ message: error.message || "Failed to generate metadata" });
+    }
+  });
+
+  // Get platform metadata for a video
+  app.get('/api/videos/:id/platform-metadata', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const videoId = Number(req.params.id);
+      const { platform } = req.query;
+
+      const video = await storage.getVideo(videoId);
+      if (!video) return res.status(404).json({ message: "Video not found" });
+      if (video.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      if (platform) {
+        const metadata = await storage.getPlatformMetadata(videoId, platform as string);
+        res.json(metadata || null);
+      } else {
+        const allMetadata = await storage.getAllPlatformMetadata(videoId);
+        res.json(allMetadata);
+      }
+    } catch (error: any) {
+      console.error("Error fetching platform metadata:", error);
+      res.status(500).json({ message: "Failed to fetch metadata" });
+    }
+  });
+
+  // ========== CLIP FILE GENERATION ROUTES ==========
+
+  // Generate actual video file for a clip using FFmpeg
+  app.post('/api/clips/:clipId/generate-file', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const clipId = Number(req.params.clipId);
+      const { resolution, aspectRatio, format } = req.body;
+
+      const clip = await storage.getVideo(clipId);
+      if (!clip) return res.status(404).json({ message: "Clip not found" });
+      if (clip.userId !== userId) return res.status(403).json({ message: "Access denied" });
+      if (!clip.parentVideoId) return res.status(400).json({ message: "This is not a clip" });
+
+      const parentVideo = await storage.getVideo(clip.parentVideoId);
+      if (!parentVideo) return res.status(404).json({ message: "Parent video not found" });
+
+      // Check if file exists
+      if (!fs.existsSync(parentVideo.storagePath)) {
+        return res.status(400).json({ message: "Source video file not found" });
+      }
+
+      // Create clip file record
+      const clipFile = await storage.createClipFile({
+        clipId,
+        parentVideoId: clip.parentVideoId,
+        format: format || 'mp4',
+        resolution: resolution || '1080p',
+        aspectRatio: aspectRatio || '16:9',
+        status: 'pending'
+      });
+
+      // Generate clip in background
+      generateClipFile(clipFile.id, clip, parentVideo).catch(async (err) => {
+        console.error(`[Clip Gen] Error generating clip ${clipId}:`, err);
+        await storage.updateClipFile(clipFile.id, {
+          status: 'failed',
+          errorMessage: err.message
+        });
+      });
+
+      res.status(202).json({
+        message: "Clip generation started",
+        clipFileId: clipFile.id,
+        status: "pending"
+      });
+    } catch (error: any) {
+      console.error("Error starting clip generation:", error);
+      res.status(500).json({ message: error.message || "Failed to start clip generation" });
+    }
+  });
+
+  // Get clip file status
+  app.get('/api/clips/:clipId/file', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const clipId = Number(req.params.clipId);
+      const clip = await storage.getVideo(clipId);
+      if (!clip) return res.status(404).json({ message: "Clip not found" });
+      if (clip.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      const clipFile = await storage.getClipFileByClipId(clipId);
+      if (!clipFile) return res.status(404).json({ message: "No generated file found" });
+
+      res.json(clipFile);
+    } catch (error: any) {
+      console.error("Error fetching clip file:", error);
+      res.status(500).json({ message: "Failed to fetch clip file" });
+    }
+  });
+
+  // Download generated clip file
+  app.get('/api/clips/:clipId/download', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const clipId = Number(req.params.clipId);
+      const clip = await storage.getVideo(clipId);
+      if (!clip) return res.status(404).json({ message: "Clip not found" });
+      if (clip.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      const clipFile = await storage.getClipFileByClipId(clipId);
+      if (!clipFile) return res.status(404).json({ message: "No generated file found" });
+      if (clipFile.status !== 'completed') {
+        return res.status(400).json({ message: `File is ${clipFile.status}` });
+      }
+      if (!clipFile.filePath || !fs.existsSync(clipFile.filePath)) {
+        return res.status(404).json({ message: "File not found on disk" });
+      }
+
+      const filename = `${clip.title || 'clip'}_${clipId}.${clipFile.format}`;
+      res.download(clipFile.filePath, filename);
+    } catch (error: any) {
+      console.error("Error downloading clip:", error);
+      res.status(500).json({ message: "Failed to download clip" });
+    }
+  });
+
+  // ========== BATCH CLIP OPERATIONS ==========
+
+  // Create multiple clips at once
+  app.post('/api/videos/:id/clips/batch', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const parentId = Number(req.params.id);
+      const { clips } = req.body;
+
+      if (!Array.isArray(clips) || clips.length === 0) {
+        return res.status(400).json({ message: "clips array is required" });
+      }
+      if (clips.length > 10) {
+        return res.status(400).json({ message: "Maximum 10 clips per batch" });
+      }
+
+      const parentVideo = await storage.getVideo(parentId);
+      if (!parentVideo) return res.status(404).json({ message: "Parent video not found" });
+      if (parentVideo.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      const createdClips = [];
+      for (const clipData of clips) {
+        const { startSec, endSec, title, description, hashtags, thumbnailPrompt } = clipData;
+
+        if (typeof startSec !== 'number' || typeof endSec !== 'number') {
+          continue; // Skip invalid entries
+        }
+        if (endSec <= startSec) continue;
+
+        const clip = await storage.createVideo({
+          userId,
+          originalFilename: `clip_${parentId}_${startSec}-${endSec}.mp4`,
+          storagePath: parentVideo.storagePath,
+          status: "ready_to_edit",
+          parentVideoId: parentId,
+          startSec,
+          endSec,
+          title: typeof title === 'string' ? title.substring(0, 200) : "",
+          description: typeof description === 'string' ? description.substring(0, 2000) : "",
+          hashtags: typeof hashtags === 'string' ? hashtags.substring(0, 500) : "",
+          thumbnailPrompt: typeof thumbnailPrompt === 'string' ? thumbnailPrompt.substring(0, 500) : "",
+          language: parentVideo.language,
+          speakerImageUrl: parentVideo.speakerImageUrl,
+        });
+
+        createdClips.push(clip);
+      }
+
+      console.log(`[Batch Clips] Created ${createdClips.length} clips from parent ${parentId}`);
+      res.status(201).json({ created: createdClips.length, clips: createdClips });
+    } catch (error: any) {
+      console.error("Error batch creating clips:", error);
+      res.status(500).json({ message: error.message || "Failed to create clips" });
+    }
+  });
+
+  // Generate files for multiple clips
+  app.post('/api/clips/batch-generate', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const { clipIds, resolution, aspectRatio, format } = req.body;
+
+      if (!Array.isArray(clipIds) || clipIds.length === 0) {
+        return res.status(400).json({ message: "clipIds array is required" });
+      }
+      if (clipIds.length > 5) {
+        return res.status(400).json({ message: "Maximum 5 clips per batch generation" });
+      }
+
+      const results = [];
+      for (const clipId of clipIds) {
+        const clip = await storage.getVideo(Number(clipId));
+        if (!clip || clip.userId !== userId || !clip.parentVideoId) {
+          results.push({ clipId, status: 'skipped', reason: 'Invalid or inaccessible' });
+          continue;
+        }
+
+        const parentVideo = await storage.getVideo(clip.parentVideoId);
+        if (!parentVideo || !fs.existsSync(parentVideo.storagePath)) {
+          results.push({ clipId, status: 'skipped', reason: 'Parent video not found' });
+          continue;
+        }
+
+        const clipFile = await storage.createClipFile({
+          clipId: Number(clipId),
+          parentVideoId: clip.parentVideoId,
+          format: format || 'mp4',
+          resolution: resolution || '1080p',
+          aspectRatio: aspectRatio || '16:9',
+          status: 'pending'
+        });
+
+        // Generate in background
+        generateClipFile(clipFile.id, clip, parentVideo).catch(async (err) => {
+          console.error(`[Batch Gen] Error for clip ${clipId}:`, err);
+          await storage.updateClipFile(clipFile.id, {
+            status: 'failed',
+            errorMessage: err.message
+          });
+        });
+
+        results.push({ clipId, status: 'queued', clipFileId: clipFile.id });
+      }
+
+      res.status(202).json({ results });
+    } catch (error: any) {
+      console.error("Error batch generating clips:", error);
+      res.status(500).json({ message: error.message || "Failed to batch generate" });
+    }
+  });
+
   return httpServer;
 }
 
@@ -2510,4 +3102,87 @@ async function publishToYouTube(videoId: number, video: any, channelId?: string)
         console.error("[YouTube Publish] Error:", error.response?.data || error.message);
         throw error;
     }
+}
+
+// Helper function to generate clip file using FFmpeg
+async function generateClipFile(clipFileId: number, clip: any, parentVideo: any): Promise<void> {
+  const clipFile = await storage.getClipFile(clipFileId);
+  if (!clipFile) throw new Error("Clip file record not found");
+
+  try {
+    // Mark as processing
+    await storage.updateClipFile(clipFileId, {
+      status: 'processing',
+      processingStartedAt: new Date()
+    });
+
+    const startSec = clip.startSec || 0;
+    const endSec = clip.endSec || startSec + 60;
+    const duration = endSec - startSec;
+
+    // Create output directory if it doesn't exist
+    const outputDir = path.join('uploads', 'clips');
+    if (!fs.existsSync(outputDir)) {
+      fs.mkdirSync(outputDir, { recursive: true });
+    }
+
+    const outputFilename = `clip_${clip.id}_${Date.now()}.${clipFile.format}`;
+    const outputPath = path.join(outputDir, outputFilename);
+
+    // Build FFmpeg command based on resolution and aspect ratio
+    let videoFilters = '';
+    const resolution = clipFile.resolution || '1080p';
+    const aspectRatio = clipFile.aspectRatio || '16:9';
+
+    // Define resolution dimensions
+    const resolutions: Record<string, { width: number; height: number }> = {
+      '1080p': { width: 1920, height: 1080 },
+      '720p': { width: 1280, height: 720 },
+      '480p': { width: 854, height: 480 },
+      'shorts': { width: 1080, height: 1920 } // Vertical for shorts
+    };
+
+    const res = resolutions[resolution] || resolutions['1080p'];
+
+    // Handle aspect ratio conversion
+    if (aspectRatio === '9:16') {
+      // Convert to vertical video (for TikTok/Reels/Shorts)
+      videoFilters = `scale=${res.height}:${res.width}:force_original_aspect_ratio=decrease,pad=${res.height}:${res.width}:(ow-iw)/2:(oh-ih)/2:black`;
+    } else if (aspectRatio === '1:1') {
+      // Square video
+      const size = Math.min(res.width, res.height);
+      videoFilters = `scale=${size}:${size}:force_original_aspect_ratio=decrease,pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:black`;
+    } else {
+      // Standard 16:9
+      videoFilters = `scale=${res.width}:${res.height}:force_original_aspect_ratio=decrease,pad=${res.width}:${res.height}:(ow-iw)/2:(oh-ih)/2:black`;
+    }
+
+    // Build FFmpeg command
+    const ffmpegCmd = `ffmpeg -y -ss ${startSec} -i "${parentVideo.storagePath}" -t ${duration} -vf "${videoFilters}" -c:v libx264 -preset medium -crf 23 -c:a aac -b:a 128k "${outputPath}"`;
+
+    console.log(`[Clip Gen] Starting FFmpeg: ${ffmpegCmd}`);
+
+    await execAsync(ffmpegCmd, { timeout: 300000 }); // 5 min timeout
+
+    // Get file size
+    const stats = fs.statSync(outputPath);
+    const fileSize = stats.size;
+
+    // Update record with success
+    await storage.updateClipFile(clipFileId, {
+      status: 'completed',
+      filePath: outputPath,
+      fileSize,
+      completedAt: new Date()
+    });
+
+    console.log(`[Clip Gen] Success: ${outputPath} (${Math.round(fileSize / 1024 / 1024)}MB)`);
+  } catch (error: any) {
+    console.error(`[Clip Gen] Failed for clip ${clip.id}:`, error.message);
+    await storage.updateClipFile(clipFileId, {
+      status: 'failed',
+      errorMessage: error.message || 'Unknown error'
+    });
+    throw error;
+  }
 }
