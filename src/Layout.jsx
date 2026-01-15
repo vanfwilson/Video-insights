@@ -4,7 +4,7 @@ import { base44 } from '@/api/base44Client';
 import { Link } from 'react-router-dom';
 import { createPageUrl } from '@/utils';
 import { Button } from '@/components/ui/button';
-import { Video, Search, Users, LogOut } from 'lucide-react';
+import { Video, Search, Users, LogOut, Film } from 'lucide-react';
 
 export default function Layout({ children, currentPageName }) {
     const { data: currentUser } = useQuery({
@@ -30,12 +30,20 @@ export default function Layout({ children, currentPageName }) {
                                     </Button>
                                 </Link>
                                 {isCreator && (
-                                    <Link to={createPageUrl('ClipManagement')}>
-                                        <Button variant={currentPageName === 'ClipManagement' ? 'default' : 'ghost'} size="sm">
-                                            <Video className="w-4 h-4 mr-2" />
-                                            Clips
-                                        </Button>
-                                    </Link>
+                                    <>
+                                        <Link to={createPageUrl('VideoClipPublisher')}>
+                                            <Button variant={currentPageName === 'VideoClipPublisher' ? 'default' : 'ghost'} size="sm">
+                                                <Film className="w-4 h-4 mr-2" />
+                                                Publish
+                                            </Button>
+                                        </Link>
+                                        <Link to={createPageUrl('ClipManagement')}>
+                                            <Button variant={currentPageName === 'ClipManagement' ? 'default' : 'ghost'} size="sm">
+                                                <Video className="w-4 h-4 mr-2" />
+                                                Clips
+                                            </Button>
+                                        </Link>
+                                    </>
                                 )}
                                 {isAdmin && (
                                     <>
