@@ -3546,73 +3546,78 @@ async function publishToYouTube(videoId: number, video: any, channelId?: string)
           }
         }
 
-        const formData = new FormData();
-        
-        // Required fields per API spec
-        formData.append('video', fs.createReadStream(videoFileToUpload));
-        formData.append('title', video.title);
-        formData.append('channel_id', channelId || 'UCa586yWZnTTfLXtZNTa5vBw'); // Default to askstephenai
-        
-        // Optional fields
-        formData.append('description', video.description || '');
-        formData.append('tags', video.tags || '');
-        formData.append('privacy', video.privacyStatus || 'public');
+        // Build the public URL for the video file
+        const baseUrl = process.env.PUBLIC_BASE_URL || 'https://test.askstephen.ai';
+        const videoFileName = path.basename(videoFileToUpload);
+        const videoUrl = `${baseUrl}/uploads/${videoFileName}`;
+        console.log(`[YouTube Publish] Video URL: ${videoUrl}`);
 
-        // Optional Thumbnail
+        // Build thumbnail URL if available
+        let thumbnailUrl: string | null = null;
         if (video.thumbnailUrl) {
-            try {
-                // If it's a local file URL
-                if (video.thumbnailUrl.includes('/uploads/')) {
-                    const fileName = path.basename(video.thumbnailUrl);
-                    const filePath = path.join('uploads', fileName);
-                    if (fs.existsSync(filePath)) {
-                        formData.append('thumbnail', fs.createReadStream(filePath));
-                    }
-                } else {
-                    // It's an external URL (unlikely for gpt-image-1 base64 path, but for robustness)
-                    const thumbRes = await axios.get(video.thumbnailUrl, { responseType: 'stream' });
-                    formData.append('thumbnail', thumbRes.data);
-                }
-            } catch (err) {
-                console.warn("[YouTube Publish] Failed to attach thumbnail", err);
+            if (video.thumbnailUrl.startsWith('http')) {
+                thumbnailUrl = video.thumbnailUrl;
+            } else if (video.thumbnailUrl.includes('/uploads/')) {
+                const thumbFileName = path.basename(video.thumbnailUrl);
+                thumbnailUrl = `${baseUrl}/uploads/${thumbFileName}`;
             }
+            console.log(`[YouTube Publish] Thumbnail URL: ${thumbnailUrl}`);
         }
 
-        // Optional Captions (VTT) - adjust timestamps if video was trimmed
+        // Build captions array for n8n
+        const captions: Array<{ language: string; content: string }> = [];
         if (video.transcript) {
-             let captions = video.transcript;
-             
-             // Adjust caption timestamps if trimmed
-             if (video.trimStartMs !== null && video.trimStartMs !== undefined && video.trimStartMs > 0) {
-               captions = adjustCaptions(captions, video.trimStartMs);
-               console.log(`[YouTube Publish] Adjusted captions by ${video.trimStartMs}ms offset`);
-             }
-             
-             const captionsBuffer = Buffer.from(captions);
-             formData.append('english_captions', captionsBuffer, {
-                 filename: 'captions.vtt',
-                 contentType: 'text/vtt'
-             });
+            let captionContent = video.transcript;
+
+            // Adjust caption timestamps if trimmed
+            if (video.trimStartMs !== null && video.trimStartMs !== undefined && video.trimStartMs > 0) {
+              captionContent = adjustCaptions(captionContent, video.trimStartMs);
+              console.log(`[YouTube Publish] Adjusted captions by ${video.trimStartMs}ms offset`);
+            }
+
+            captions.push({
+                language: 'en',
+                content: captionContent
+            });
         }
 
-        const response = await axios.post('https://youtube-api.aiautomationauthority.com/upload/complete', formData, {
+        // Prepare payload for n8n webhook
+        const payload = {
+            video_url: videoUrl,
+            title: video.title,
+            description: video.description || '',
+            tags: video.tags ? video.tags.split(',').map((t: string) => t.trim()) : [],
+            privacy_status: video.privacyStatus || 'public',
+            thumbnail_url: thumbnailUrl,
+            captions: captions,
+            channel_id: channelId || 'UCa586yWZnTTfLXtZNTa5vBw' // Default channel
+        };
+
+        console.log(`[YouTube Publish] Calling n8n webhook with payload:`, {
+            ...payload,
+            captions: `${captions.length} caption tracks`
+        });
+
+        // Call n8n webhook
+        const n8nWebhookUrl = process.env.N8N_PUBLISH_URL || 'https://automation.aiautomationauthority.com/webhook/youtube-publish';
+        const response = await axios.post(n8nWebhookUrl, payload, {
             headers: {
-                ...formData.getHeaders(),
+                'Content-Type': 'application/json'
             },
-            maxContentLength: Infinity,
-            maxBodyLength: Infinity,
             timeout: 600000 // 10 minutes
         });
 
         const result = response.data;
-        if (result.success) {
+        console.log(`[YouTube Publish] n8n response:`, result);
+
+        if (result.youtube_id || result.status === 'published') {
             await storage.updateVideo(videoId, {
                 status: "published",
-                youtubeId: result.video_id,
-                youtubeUrl: result.url
+                youtubeId: result.youtube_id,
+                youtubeUrl: result.youtube_url || `https://youtube.com/watch?v=${result.youtube_id}`
             });
-            console.log(`[YouTube Publish] Success: ${result.url}`);
-            
+            console.log(`[YouTube Publish] Success: ${result.youtube_url}`);
+
             // Clean up processed file if it was created
             if (processedFilePath && fs.existsSync(processedFilePath)) {
               try {
@@ -3623,7 +3628,7 @@ async function publishToYouTube(videoId: number, video: any, channelId?: string)
               }
             }
         } else {
-            throw new Error(result.message || "Upload failed");
+            throw new Error(result.message || result.error || "Upload failed");
         }
     } catch (error: any) {
         console.error("[YouTube Publish] Error:", error.response?.data || error.message);
