@@ -1,5 +1,5 @@
 import { db } from "./db";
-import { 
+import {
   videos, type InsertVideo, type Video,
   users, type User, type UpsertUser, type UserRole,
   youtubeChannels, type YoutubeChannel, type InsertYoutubeChannel,
@@ -17,7 +17,10 @@ import {
   clientBusinesses, type ClientBusiness, type InsertClientBusiness,
   leadSearches, type LeadSearch, type InsertLeadSearch,
   leads, type Lead, type InsertLead,
-  leadsSwotAnalyses, type LeadsSwotAnalysis, type InsertLeadsSwotAnalysis
+  leadsSwotAnalyses, type LeadsSwotAnalysis, type InsertLeadsSwotAnalysis,
+  companies, type Company, type InsertCompany,
+  companyMemberships, type CompanyMembership, type InsertCompanyMembership, type CompanyMembershipRole,
+  userSocialAccounts, type UserSocialAccount, type InsertUserSocialAccount, type SocialPlatform
 } from "@shared/schema";
 import { eq, and, desc, isNotNull } from "drizzle-orm";
 
@@ -111,6 +114,23 @@ export interface IStorage {
   // Clip operations
   getClipsForVideo(parentVideoId: number, userId: string): Promise<Video[]>;
   getAllVideos(): Promise<Video[]>;
+
+  // Company operations
+  getAllCompanies(): Promise<Company[]>;
+  getCompany(id: number): Promise<Company | undefined>;
+  createCompany(data: InsertCompany): Promise<Company>;
+  updateCompany(id: number, updates: Partial<InsertCompany>): Promise<Company>;
+  deleteCompany(id: number): Promise<void>;
+  getCompanyMemberships(companyId: number): Promise<CompanyMembership[]>;
+  getUserCompanies(userId: string): Promise<(Company & { membershipRole: string })[]>;
+
+  // Social account operations
+  getAllSocialAccounts(): Promise<UserSocialAccount[]>;
+  getUserSocialAccounts(userId: string): Promise<UserSocialAccount[]>;
+  getSocialAccount(id: number): Promise<UserSocialAccount | undefined>;
+  createSocialAccount(data: InsertUserSocialAccount): Promise<UserSocialAccount>;
+  updateSocialAccount(id: number, updates: Partial<InsertUserSocialAccount>): Promise<UserSocialAccount>;
+  deleteSocialAccount(id: number): Promise<void>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -656,6 +676,101 @@ export class DatabaseStorage implements IStorage {
   
   async getAllVideos(): Promise<Video[]> {
     return db.select().from(videos).orderBy(desc(videos.createdAt));
+  }
+
+  // ============================================
+  // Company operations
+  // ============================================
+
+  async getAllCompanies(): Promise<Company[]> {
+    return db.select().from(companies).orderBy(desc(companies.createdAt));
+  }
+
+  async getCompany(id: number): Promise<Company | undefined> {
+    const [company] = await db.select().from(companies).where(eq(companies.id, id));
+    return company;
+  }
+
+  async createCompany(data: InsertCompany): Promise<Company> {
+    const [newCompany] = await db.insert(companies).values({
+      ...data,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }).returning();
+    return newCompany;
+  }
+
+  async updateCompany(id: number, updates: Partial<InsertCompany>): Promise<Company> {
+    const [updated] = await db
+      .update(companies)
+      .set({ ...updates, updatedAt: new Date() })
+      .where(eq(companies.id, id))
+      .returning();
+    return updated;
+  }
+
+  async deleteCompany(id: number): Promise<void> {
+    // Delete associated memberships first
+    await db.delete(companyMemberships).where(eq(companyMemberships.companyId, id));
+    await db.delete(companies).where(eq(companies.id, id));
+  }
+
+  async getCompanyMemberships(companyId: number): Promise<CompanyMembership[]> {
+    return db.select().from(companyMemberships).where(eq(companyMemberships.companyId, companyId));
+  }
+
+  async getUserCompanies(userId: string): Promise<(Company & { membershipRole: string })[]> {
+    const memberships = await db.select()
+      .from(companyMemberships)
+      .where(eq(companyMemberships.userId, userId));
+
+    const result: (Company & { membershipRole: string })[] = [];
+    for (const m of memberships) {
+      const company = await this.getCompany(m.companyId);
+      if (company) {
+        result.push({ ...company, membershipRole: m.role });
+      }
+    }
+    return result;
+  }
+
+  // ============================================
+  // Social account operations
+  // ============================================
+
+  async getAllSocialAccounts(): Promise<UserSocialAccount[]> {
+    return db.select().from(userSocialAccounts).orderBy(desc(userSocialAccounts.createdAt));
+  }
+
+  async getUserSocialAccounts(userId: string): Promise<UserSocialAccount[]> {
+    return db.select().from(userSocialAccounts).where(eq(userSocialAccounts.userId, userId));
+  }
+
+  async getSocialAccount(id: number): Promise<UserSocialAccount | undefined> {
+    const [account] = await db.select().from(userSocialAccounts).where(eq(userSocialAccounts.id, id));
+    return account;
+  }
+
+  async createSocialAccount(data: InsertUserSocialAccount): Promise<UserSocialAccount> {
+    const [newAccount] = await db.insert(userSocialAccounts).values({
+      ...data,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }).returning();
+    return newAccount;
+  }
+
+  async updateSocialAccount(id: number, updates: Partial<InsertUserSocialAccount>): Promise<UserSocialAccount> {
+    const [updated] = await db
+      .update(userSocialAccounts)
+      .set({ ...updates, updatedAt: new Date() })
+      .where(eq(userSocialAccounts.id, id))
+      .returning();
+    return updated;
+  }
+
+  async deleteSocialAccount(id: number): Promise<void> {
+    await db.delete(userSocialAccounts).where(eq(userSocialAccounts.id, id));
   }
 }
 

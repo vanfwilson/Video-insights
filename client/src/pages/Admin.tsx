@@ -43,10 +43,21 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
-import { ArrowLeft, Plus, Trash2, Users, Tv, Loader2, Pencil, Save, X } from "lucide-react";
-import type { User, YoutubeChannel } from "@shared/models/auth";
+import { ArrowLeft, Plus, Trash2, Users, Tv, Loader2, Pencil, Save, X, Building2, Globe } from "lucide-react";
+import type { User, YoutubeChannel, Company, UserSocialAccount, SocialPlatform } from "@shared/models/auth";
 
 type UserWithChannels = User & { channels: YoutubeChannel[]; defaultChannelId?: string | null };
+
+// Social platform options
+const SOCIAL_PLATFORMS: { value: SocialPlatform; label: string; required?: boolean }[] = [
+  { value: "youtube", label: "YouTube", required: true },
+  { value: "facebook", label: "Facebook" },
+  { value: "linkedin", label: "LinkedIn" },
+  { value: "x", label: "X (Twitter)" },
+  { value: "instagram", label: "Instagram" },
+  { value: "vimeo", label: "Vimeo" },
+  { value: "tiktok", label: "TikTok" },
+];
 
 export default function Admin() {
   const { user, isLoading: authLoading } = useAuth();
@@ -76,6 +87,37 @@ export default function Admin() {
   const [editingNotesUserId, setEditingNotesUserId] = useState<string | null>(null);
   const [editingNotesValue, setEditingNotesValue] = useState("");
 
+  // Company dialog state
+  const [companyDialogOpen, setCompanyDialogOpen] = useState(false);
+  const [companyDialogMode, setCompanyDialogMode] = useState<"add" | "edit">("add");
+  const [companyDialogId, setCompanyDialogId] = useState<number | null>(null);
+  const [companyForm, setCompanyForm] = useState({
+    name: "",
+    industry: "",
+    description: "",
+    address: "",
+    city: "",
+    state: "",
+    zipCode: "",
+    phone: "",
+    email: "",
+    website: "",
+  });
+  const [deleteConfirmCompany, setDeleteConfirmCompany] = useState<Company | null>(null);
+
+  // Social account dialog state
+  const [socialDialogOpen, setSocialDialogOpen] = useState(false);
+  const [socialDialogMode, setSocialDialogMode] = useState<"add" | "edit">("add");
+  const [socialDialogId, setSocialDialogId] = useState<number | null>(null);
+  const [socialForm, setSocialForm] = useState({
+    userId: "",
+    platforms: ["youtube"] as SocialPlatform[],
+    accountName: "",
+    accountEmail: "",
+    channelId: "",
+  });
+  const [deleteConfirmSocial, setDeleteConfirmSocial] = useState<UserSocialAccount | null>(null);
+
   const isSuperadmin = user?.role === "superadmin";
 
   const { data: users = [], isLoading: usersLoading } = useQuery<UserWithChannels[]>({
@@ -85,6 +127,16 @@ export default function Admin() {
 
   const { data: channels = [], isLoading: channelsLoading } = useQuery<YoutubeChannel[]>({
     queryKey: ["/api/admin/channels"],
+    enabled: isSuperadmin,
+  });
+
+  const { data: companies = [], isLoading: companiesLoading } = useQuery<Company[]>({
+    queryKey: ["/api/admin/companies"],
+    enabled: isSuperadmin,
+  });
+
+  const { data: socialAccounts = [], isLoading: socialAccountsLoading } = useQuery<UserSocialAccount[]>({
+    queryKey: ["/api/admin/social-accounts"],
     enabled: isSuperadmin,
   });
 
@@ -225,6 +277,92 @@ export default function Admin() {
     },
   });
 
+  // Company mutations
+  const createCompanyMutation = useMutation({
+    mutationFn: async (data: Partial<Company>) => {
+      return apiRequest("POST", "/api/admin/companies", data);
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/companies"] });
+      closeCompanyDialog();
+      toast({ title: "Company created successfully" });
+    },
+    onError: (error: any) => {
+      toast({ title: error.message || "Failed to create company", variant: "destructive" });
+    },
+  });
+
+  const updateCompanyMutation = useMutation({
+    mutationFn: async ({ id, updates }: { id: number; updates: Partial<Company> }) => {
+      return apiRequest("PATCH", `/api/admin/companies/${id}`, updates);
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/companies"] });
+      closeCompanyDialog();
+      toast({ title: "Company updated successfully" });
+    },
+    onError: (error: any) => {
+      toast({ title: error.message || "Failed to update company", variant: "destructive" });
+    },
+  });
+
+  const deleteCompanyMutation = useMutation({
+    mutationFn: async (id: number) => {
+      return apiRequest("DELETE", `/api/admin/companies/${id}`);
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/companies"] });
+      setDeleteConfirmCompany(null);
+      toast({ title: "Company deleted" });
+    },
+    onError: (error: any) => {
+      toast({ title: error.message || "Failed to delete company", variant: "destructive" });
+    },
+  });
+
+  // Social account mutations
+  const createSocialAccountMutation = useMutation({
+    mutationFn: async (data: Partial<UserSocialAccount>) => {
+      return apiRequest("POST", "/api/admin/social-accounts", data);
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/social-accounts"] });
+      closeSocialDialog();
+      toast({ title: "Social account created successfully" });
+    },
+    onError: (error: any) => {
+      toast({ title: error.message || "Failed to create social account", variant: "destructive" });
+    },
+  });
+
+  const updateSocialAccountMutation = useMutation({
+    mutationFn: async ({ id, updates }: { id: number; updates: Partial<UserSocialAccount> }) => {
+      return apiRequest("PATCH", `/api/admin/social-accounts/${id}`, updates);
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/social-accounts"] });
+      closeSocialDialog();
+      toast({ title: "Social account updated successfully" });
+    },
+    onError: (error: any) => {
+      toast({ title: error.message || "Failed to update social account", variant: "destructive" });
+    },
+  });
+
+  const deleteSocialAccountMutation = useMutation({
+    mutationFn: async (id: number) => {
+      return apiRequest("DELETE", `/api/admin/social-accounts/${id}`);
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/admin/social-accounts"] });
+      setDeleteConfirmSocial(null);
+      toast({ title: "Social account deleted" });
+    },
+    onError: (error: any) => {
+      toast({ title: error.message || "Failed to delete social account", variant: "destructive" });
+    },
+  });
+
   if (authLoading) {
     return (
       <div className="min-h-screen flex items-center justify-center">
@@ -335,6 +473,130 @@ export default function Admin() {
     return channel?.name || channelId;
   };
 
+  // Company dialog helpers
+  const openAddCompanyDialog = () => {
+    setCompanyDialogMode("add");
+    setCompanyDialogId(null);
+    setCompanyForm({
+      name: "",
+      industry: "",
+      description: "",
+      address: "",
+      city: "",
+      state: "",
+      zipCode: "",
+      phone: "",
+      email: "",
+      website: "",
+    });
+    setCompanyDialogOpen(true);
+  };
+
+  const openEditCompanyDialog = (c: Company) => {
+    setCompanyDialogMode("edit");
+    setCompanyDialogId(c.id);
+    setCompanyForm({
+      name: c.name || "",
+      industry: c.industry || "",
+      description: c.description || "",
+      address: c.address || "",
+      city: c.city || "",
+      state: c.state || "",
+      zipCode: c.zipCode || "",
+      phone: c.phone || "",
+      email: c.email || "",
+      website: c.website || "",
+    });
+    setCompanyDialogOpen(true);
+  };
+
+  const closeCompanyDialog = () => {
+    setCompanyDialogOpen(false);
+    setCompanyDialogId(null);
+  };
+
+  const handleSaveCompany = () => {
+    if (!companyForm.name) return;
+    if (companyDialogMode === "add") {
+      createCompanyMutation.mutate(companyForm);
+    } else if (companyDialogId) {
+      updateCompanyMutation.mutate({ id: companyDialogId, updates: companyForm });
+    }
+  };
+
+  // Social account dialog helpers
+  const openAddSocialDialog = () => {
+    setSocialDialogMode("add");
+    setSocialDialogId(null);
+    setSocialForm({
+      userId: "",
+      platforms: ["youtube"], // YouTube is required by default
+      accountName: "",
+      accountEmail: "",
+      channelId: "",
+    });
+    setSocialDialogOpen(true);
+  };
+
+  const openEditSocialDialog = (s: UserSocialAccount) => {
+    setSocialDialogMode("edit");
+    setSocialDialogId(s.id);
+    setSocialForm({
+      userId: s.userId || "",
+      platforms: [s.platform as SocialPlatform],
+      accountName: s.accountName || "",
+      accountEmail: s.accountEmail || "",
+      channelId: s.channelId || "",
+    });
+    setSocialDialogOpen(true);
+  };
+
+  const closeSocialDialog = () => {
+    setSocialDialogOpen(false);
+    setSocialDialogId(null);
+  };
+
+  const handleSaveSocial = () => {
+    if (!socialForm.userId || socialForm.platforms.length === 0) return;
+    // Create one account per platform
+    if (socialDialogMode === "add") {
+      for (const platform of socialForm.platforms) {
+        createSocialAccountMutation.mutate({
+          userId: socialForm.userId,
+          platform,
+          accountName: socialForm.accountName || undefined,
+          accountEmail: socialForm.accountEmail || undefined,
+          channelId: socialForm.channelId || undefined,
+        });
+      }
+    } else if (socialDialogId) {
+      updateSocialAccountMutation.mutate({
+        id: socialDialogId,
+        updates: {
+          accountName: socialForm.accountName || undefined,
+          accountEmail: socialForm.accountEmail || undefined,
+          channelId: socialForm.channelId || undefined,
+        },
+      });
+    }
+  };
+
+  const togglePlatformSelection = (platform: SocialPlatform) => {
+    // YouTube is required and cannot be deselected
+    if (platform === "youtube") return;
+    setSocialForm(prev => ({
+      ...prev,
+      platforms: prev.platforms.includes(platform)
+        ? prev.platforms.filter(p => p !== platform)
+        : [...prev.platforms, platform],
+    }));
+  };
+
+  const getUserName = (userId: string) => {
+    const u = users.find(u => u.id === userId);
+    return u ? `${u.firstName || ''} ${u.lastName || ''}`.trim() || u.email : userId;
+  };
+
   return (
     <div className="min-h-screen bg-slate-50">
       <header className="bg-white border-b border-slate-200 sticky top-0 z-50">
@@ -430,10 +692,20 @@ export default function Admin() {
               <Users className="w-5 h-5 text-slate-600" />
               <CardTitle>Users & Channel Assignments</CardTitle>
             </div>
-            <Button onClick={openAddUserDialog} data-testid="button-add-user">
-              <Plus className="w-4 h-4 mr-2" />
-              Add User
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button onClick={openAddUserDialog} data-testid="button-add-user">
+                <Plus className="w-4 h-4 mr-2" />
+                Add User
+              </Button>
+              <Button variant="outline" onClick={openAddCompanyDialog} data-testid="button-add-company-header">
+                <Building2 className="w-4 h-4 mr-2" />
+                Add Company
+              </Button>
+              <Button variant="outline" onClick={openAddSocialDialog} data-testid="button-add-social-header">
+                <Globe className="w-4 h-4 mr-2" />
+                Add Social Channel
+              </Button>
+            </div>
           </CardHeader>
           <CardContent>
             {usersLoading ? (
@@ -565,6 +837,152 @@ export default function Admin() {
             )}
           </CardContent>
         </Card>
+
+        {/* Companies Management Section */}
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between gap-4">
+            <div className="flex items-center gap-2">
+              <Building2 className="w-5 h-5 text-slate-600" />
+              <CardTitle>Companies</CardTitle>
+            </div>
+            <Button onClick={openAddCompanyDialog} data-testid="button-add-company">
+              <Plus className="w-4 h-4 mr-2" />
+              Add Company
+            </Button>
+          </CardHeader>
+          <CardContent>
+            {companiesLoading ? (
+              <div className="flex justify-center py-8">
+                <Loader2 className="w-6 h-6 animate-spin" />
+              </div>
+            ) : companies.length === 0 ? (
+              <p className="text-slate-500 text-center py-4">No companies found.</p>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Name</TableHead>
+                    <TableHead>Industry</TableHead>
+                    <TableHead>Location</TableHead>
+                    <TableHead>Contact</TableHead>
+                    <TableHead className="w-20"></TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {companies.map((c) => (
+                    <TableRow key={c.id} data-testid={`row-company-${c.id}`}>
+                      <TableCell className="font-medium">{c.name}</TableCell>
+                      <TableCell className="text-slate-500">{c.industry || "—"}</TableCell>
+                      <TableCell className="text-slate-500">
+                        {c.city && c.state ? `${c.city}, ${c.state}` : c.city || c.state || "—"}
+                      </TableCell>
+                      <TableCell className="text-slate-500">{c.email || c.phone || "—"}</TableCell>
+                      <TableCell>
+                        <div className="flex items-center gap-1">
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            onClick={() => openEditCompanyDialog(c)}
+                            title="Edit company"
+                            data-testid={`button-edit-company-${c.id}`}
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </Button>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            onClick={() => setDeleteConfirmCompany(c)}
+                            title="Delete company"
+                            className="text-slate-400 hover:text-red-500"
+                            data-testid={`button-delete-company-${c.id}`}
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </CardContent>
+        </Card>
+
+        {/* Social Accounts Management Section */}
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between gap-4">
+            <div className="flex items-center gap-2">
+              <Globe className="w-5 h-5 text-slate-600" />
+              <CardTitle>Social Accounts</CardTitle>
+            </div>
+            <Button onClick={openAddSocialDialog} data-testid="button-add-social">
+              <Plus className="w-4 h-4 mr-2" />
+              Add Social Channel
+            </Button>
+          </CardHeader>
+          <CardContent>
+            {socialAccountsLoading ? (
+              <div className="flex justify-center py-8">
+                <Loader2 className="w-6 h-6 animate-spin" />
+              </div>
+            ) : socialAccounts.length === 0 ? (
+              <p className="text-slate-500 text-center py-4">No social accounts found.</p>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>User</TableHead>
+                    <TableHead>Platform</TableHead>
+                    <TableHead>Account Name</TableHead>
+                    <TableHead>Channel ID</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead className="w-20"></TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {socialAccounts.map((s) => (
+                    <TableRow key={s.id} data-testid={`row-social-${s.id}`}>
+                      <TableCell className="font-medium">{getUserName(s.userId)}</TableCell>
+                      <TableCell>
+                        <Badge variant="secondary">{s.platform}</Badge>
+                      </TableCell>
+                      <TableCell className="text-slate-500">{s.accountName || "—"}</TableCell>
+                      <TableCell className="text-slate-500 font-mono text-xs">{s.channelId || "—"}</TableCell>
+                      <TableCell>
+                        <Badge variant={s.isActive ? "default" : "outline"}>
+                          {s.isActive ? "Active" : "Inactive"}
+                        </Badge>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex items-center gap-1">
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            onClick={() => openEditSocialDialog(s)}
+                            title="Edit social account"
+                            data-testid={`button-edit-social-${s.id}`}
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </Button>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            onClick={() => setDeleteConfirmSocial(s)}
+                            title="Delete social account"
+                            className="text-slate-400 hover:text-red-500"
+                            data-testid={`button-delete-social-${s.id}`}
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </CardContent>
+        </Card>
       </main>
 
       <Dialog open={userDialogOpen} onOpenChange={(open) => !open && closeUserDialog()}>
@@ -674,6 +1092,38 @@ export default function Admin() {
                 data-testid="textarea-user-notes"
               />
             </div>
+            {/* Quick Add Company/Social Channel */}
+            <div className="border-t pt-4 mt-4">
+              <Label className="text-slate-500 text-xs uppercase tracking-wider">Quick Actions</Label>
+              <div className="flex gap-2 mt-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    closeUserDialog();
+                    openAddCompanyDialog();
+                  }}
+                  data-testid="button-add-company-dialog"
+                >
+                  <Building2 className="w-4 h-4 mr-2" />
+                  Add Company
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    closeUserDialog();
+                    openAddSocialDialog();
+                  }}
+                  data-testid="button-add-social-dialog"
+                >
+                  <Globe className="w-4 h-4 mr-2" />
+                  Add Social Channel
+                </Button>
+              </div>
+            </div>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={closeUserDialog}>
@@ -715,6 +1165,315 @@ export default function Admin() {
               data-testid="button-confirm-delete"
             >
               {deleteUserMutation.isPending ? (
+                <Loader2 className="w-4 h-4 animate-spin mr-2" />
+              ) : (
+                <Trash2 className="w-4 h-4 mr-2" />
+              )}
+              Delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Company Dialog */}
+      <Dialog open={companyDialogOpen} onOpenChange={(open) => !open && closeCompanyDialog()}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{companyDialogMode === "add" ? "Add New Company" : "Edit Company"}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4 py-4 max-h-[70vh] overflow-y-auto">
+            <div className="space-y-2">
+              <Label htmlFor="company-name">Company Name *</Label>
+              <Input
+                id="company-name"
+                placeholder="Acme Inc."
+                value={companyForm.name}
+                onChange={(e) => setCompanyForm({ ...companyForm, name: e.target.value })}
+                data-testid="input-company-name"
+              />
+            </div>
+            <div className="flex gap-4">
+              <div className="flex-1 space-y-2">
+                <Label htmlFor="company-industry">Industry</Label>
+                <Input
+                  id="company-industry"
+                  placeholder="Technology"
+                  value={companyForm.industry}
+                  onChange={(e) => setCompanyForm({ ...companyForm, industry: e.target.value })}
+                  data-testid="input-company-industry"
+                />
+              </div>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="company-description">Description</Label>
+              <Textarea
+                id="company-description"
+                placeholder="Brief description of the company..."
+                value={companyForm.description}
+                onChange={(e) => setCompanyForm({ ...companyForm, description: e.target.value })}
+                rows={2}
+                data-testid="textarea-company-description"
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="company-address">Address</Label>
+              <Input
+                id="company-address"
+                placeholder="123 Main St"
+                value={companyForm.address}
+                onChange={(e) => setCompanyForm({ ...companyForm, address: e.target.value })}
+                data-testid="input-company-address"
+              />
+            </div>
+            <div className="flex gap-4">
+              <div className="flex-1 space-y-2">
+                <Label htmlFor="company-city">City</Label>
+                <Input
+                  id="company-city"
+                  placeholder="New York"
+                  value={companyForm.city}
+                  onChange={(e) => setCompanyForm({ ...companyForm, city: e.target.value })}
+                  data-testid="input-company-city"
+                />
+              </div>
+              <div className="w-24 space-y-2">
+                <Label htmlFor="company-state">State</Label>
+                <Input
+                  id="company-state"
+                  placeholder="NY"
+                  value={companyForm.state}
+                  onChange={(e) => setCompanyForm({ ...companyForm, state: e.target.value })}
+                  data-testid="input-company-state"
+                />
+              </div>
+              <div className="w-28 space-y-2">
+                <Label htmlFor="company-zip">ZIP</Label>
+                <Input
+                  id="company-zip"
+                  placeholder="10001"
+                  value={companyForm.zipCode}
+                  onChange={(e) => setCompanyForm({ ...companyForm, zipCode: e.target.value })}
+                  data-testid="input-company-zip"
+                />
+              </div>
+            </div>
+            <div className="flex gap-4">
+              <div className="flex-1 space-y-2">
+                <Label htmlFor="company-phone">Phone</Label>
+                <Input
+                  id="company-phone"
+                  placeholder="(555) 123-4567"
+                  value={companyForm.phone}
+                  onChange={(e) => setCompanyForm({ ...companyForm, phone: e.target.value })}
+                  data-testid="input-company-phone"
+                />
+              </div>
+              <div className="flex-1 space-y-2">
+                <Label htmlFor="company-email">Email</Label>
+                <Input
+                  id="company-email"
+                  type="email"
+                  placeholder="contact@acme.com"
+                  value={companyForm.email}
+                  onChange={(e) => setCompanyForm({ ...companyForm, email: e.target.value })}
+                  data-testid="input-company-email"
+                />
+              </div>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="company-website">Website</Label>
+              <Input
+                id="company-website"
+                placeholder="https://www.acme.com"
+                value={companyForm.website}
+                onChange={(e) => setCompanyForm({ ...companyForm, website: e.target.value })}
+                data-testid="input-company-website"
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={closeCompanyDialog}>
+              Cancel
+            </Button>
+            <Button
+              onClick={handleSaveCompany}
+              disabled={!companyForm.name || createCompanyMutation.isPending || updateCompanyMutation.isPending}
+              data-testid="button-save-company"
+            >
+              {(createCompanyMutation.isPending || updateCompanyMutation.isPending) ? (
+                <Loader2 className="w-4 h-4 animate-spin mr-2" />
+              ) : companyDialogMode === "add" ? (
+                <Plus className="w-4 h-4 mr-2" />
+              ) : (
+                <Save className="w-4 h-4 mr-2" />
+              )}
+              {companyDialogMode === "add" ? "Add Company" : "Save Changes"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete Company Confirmation */}
+      <AlertDialog open={!!deleteConfirmCompany} onOpenChange={(open) => !open && setDeleteConfirmCompany(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete Company</AlertDialogTitle>
+            <AlertDialogDescription>
+              Are you sure you want to delete "{deleteConfirmCompany?.name}"?
+              This action cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => deleteConfirmCompany && deleteCompanyMutation.mutate(deleteConfirmCompany.id)}
+              className="bg-red-600 hover:bg-red-700"
+              disabled={deleteCompanyMutation.isPending}
+            >
+              {deleteCompanyMutation.isPending ? (
+                <Loader2 className="w-4 h-4 animate-spin mr-2" />
+              ) : (
+                <Trash2 className="w-4 h-4 mr-2" />
+              )}
+              Delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Social Account Dialog */}
+      <Dialog open={socialDialogOpen} onOpenChange={(open) => !open && closeSocialDialog()}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{socialDialogMode === "add" ? "Add Social Channel" : "Edit Social Account"}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4 py-4 max-h-[70vh] overflow-y-auto">
+            <div className="space-y-2">
+              <Label>User *</Label>
+              <Select
+                value={socialForm.userId}
+                onValueChange={(userId) => setSocialForm({ ...socialForm, userId })}
+                disabled={socialDialogMode === "edit"}
+              >
+                <SelectTrigger data-testid="select-social-user">
+                  <SelectValue placeholder="Select a user..." />
+                </SelectTrigger>
+                <SelectContent>
+                  {users.map((u) => (
+                    <SelectItem key={u.id} value={u.id}>
+                      {u.firstName} {u.lastName} ({u.email})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            {socialDialogMode === "add" && (
+              <div className="space-y-2">
+                <Label>Platforms * (YouTube is required)</Label>
+                <div className="border rounded-md p-3 space-y-2 max-h-40 overflow-y-auto">
+                  {SOCIAL_PLATFORMS.map((platform) => (
+                    <div key={platform.value} className="flex items-center gap-2">
+                      <Checkbox
+                        id={`platform-${platform.value}`}
+                        checked={socialForm.platforms.includes(platform.value)}
+                        onCheckedChange={() => togglePlatformSelection(platform.value)}
+                        disabled={platform.required}
+                        data-testid={`checkbox-platform-${platform.value}`}
+                      />
+                      <label
+                        htmlFor={`platform-${platform.value}`}
+                        className={`text-sm cursor-pointer ${platform.required ? 'font-medium' : ''}`}
+                      >
+                        {platform.label} {platform.required && "(Required)"}
+                      </label>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+            {socialDialogMode === "edit" && (
+              <div className="space-y-2">
+                <Label>Platform</Label>
+                <Badge variant="secondary" className="text-sm">
+                  {SOCIAL_PLATFORMS.find(p => socialForm.platforms.includes(p.value))?.label || socialForm.platforms[0]}
+                </Badge>
+              </div>
+            )}
+            <div className="space-y-2">
+              <Label htmlFor="social-account-name">Account Name</Label>
+              <Input
+                id="social-account-name"
+                placeholder="My YouTube Channel"
+                value={socialForm.accountName}
+                onChange={(e) => setSocialForm({ ...socialForm, accountName: e.target.value })}
+                data-testid="input-social-account-name"
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="social-account-email">Account Email</Label>
+              <Input
+                id="social-account-email"
+                type="email"
+                placeholder="account@example.com"
+                value={socialForm.accountEmail}
+                onChange={(e) => setSocialForm({ ...socialForm, accountEmail: e.target.value })}
+                data-testid="input-social-account-email"
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="social-channel-id">Channel/Page ID</Label>
+              <Input
+                id="social-channel-id"
+                placeholder="UCa586yWZnTTfLXtZNTa5vBw"
+                value={socialForm.channelId}
+                onChange={(e) => setSocialForm({ ...socialForm, channelId: e.target.value })}
+                data-testid="input-social-channel-id"
+              />
+              <p className="text-xs text-slate-500">
+                For YouTube, this is the channel ID. For other platforms, enter the page/account ID.
+              </p>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={closeSocialDialog}>
+              Cancel
+            </Button>
+            <Button
+              onClick={handleSaveSocial}
+              disabled={!socialForm.userId || socialForm.platforms.length === 0 || createSocialAccountMutation.isPending || updateSocialAccountMutation.isPending}
+              data-testid="button-save-social"
+            >
+              {(createSocialAccountMutation.isPending || updateSocialAccountMutation.isPending) ? (
+                <Loader2 className="w-4 h-4 animate-spin mr-2" />
+              ) : socialDialogMode === "add" ? (
+                <Plus className="w-4 h-4 mr-2" />
+              ) : (
+                <Save className="w-4 h-4 mr-2" />
+              )}
+              {socialDialogMode === "add" ? "Add Social Channel" : "Save Changes"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete Social Account Confirmation */}
+      <AlertDialog open={!!deleteConfirmSocial} onOpenChange={(open) => !open && setDeleteConfirmSocial(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete Social Account</AlertDialogTitle>
+            <AlertDialogDescription>
+              Are you sure you want to delete this {deleteConfirmSocial?.platform} account ({deleteConfirmSocial?.accountName || deleteConfirmSocial?.channelId})?
+              This action cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => deleteConfirmSocial && deleteSocialAccountMutation.mutate(deleteConfirmSocial.id)}
+              className="bg-red-600 hover:bg-red-700"
+              disabled={deleteSocialAccountMutation.isPending}
+            >
+              {deleteSocialAccountMutation.isPending ? (
                 <Loader2 className="w-4 h-4 animate-spin mr-2" />
               ) : (
                 <Trash2 className="w-4 h-4 mr-2" />

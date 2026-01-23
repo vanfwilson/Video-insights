@@ -14,8 +14,9 @@ export default function Upload() {
   const [file, setFile] = useState<File | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [activeTab, setActiveTab] = useState<string>("local");
+  const [uploadProgress, setUploadProgress] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
-  const { mutate: upload, isPending } = useUploadVideo();
+  const { mutate: upload, isPending } = useUploadVideo(setUploadProgress);
   const [, setLocation] = useLocation();
   const { toast } = useToast();
   const { user, isLoading: authLoading } = useAuth();
@@ -79,6 +80,7 @@ export default function Upload() {
   const handleSubmit = () => {
     if (!file) return;
 
+    setUploadProgress(0); // Reset progress
     const formData = new FormData();
     formData.append("file", file);
 
@@ -177,14 +179,33 @@ export default function Upload() {
                     ) : (
                       <>
                         <p className="text-lg font-bold text-slate-900">Click to upload or drag and drop</p>
-                        <p className="text-sm text-slate-500">MP4, MOV or AVI (max 500MB)</p>
+                        <p className="text-sm text-slate-500">MP4, MOV or AVI (max 4GB)</p>
                       </>
                     )}
                   </div>
                 </div>
               </div>
 
-              <div className="mt-8 flex justify-center">
+              <div className="mt-8 flex flex-col gap-4">
+                {isPending && (
+                  <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-sm font-medium text-slate-700">Uploading video...</span>
+                      <span className="text-sm font-bold text-primary">{uploadProgress}%</span>
+                    </div>
+                    <div className="h-3 bg-slate-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-primary to-primary/80 rounded-full transition-all duration-300 ease-out"
+                        style={{ width: `${uploadProgress}%` }}
+                      />
+                    </div>
+                    <p className="text-xs text-slate-500 mt-2">
+                      {uploadProgress < 100
+                        ? "Please don't close this page while uploading..."
+                        : "Processing your video..."}
+                    </p>
+                  </div>
+                )}
                 <button
                   onClick={handleSubmit}
                   disabled={!file || isPending}
@@ -199,7 +220,7 @@ export default function Upload() {
                   {isPending ? (
                     <span className="flex items-center justify-center gap-2">
                       <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                      Uploading...
+                      {uploadProgress < 100 ? `Uploading ${uploadProgress}%` : "Processing..."}
                     </span>
                   ) : (
                     "Start Processing"

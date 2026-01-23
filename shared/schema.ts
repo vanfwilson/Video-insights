@@ -29,6 +29,10 @@ export const videos = pgTable("videos", {
   tags: text("tags"),
   thumbnailPrompt: text("thumbnail_prompt"),
   thumbnailUrl: text("thumbnail_url"),
+
+  // Multiple options for user selection
+  titleOptions: jsonb("title_options"), // Array of 5 title options
+  thumbnailOptions: jsonb("thumbnail_options"), // Array of 3 {prompt, text} options
   speakerImageUrl: text("speaker_image_url"),
   language: text("language").default("en"),
 
@@ -40,6 +44,7 @@ export const videos = pgTable("videos", {
   
   // Clip fields (for viral clips extracted from parent videos)
   parentVideoId: integer("parent_video_id"), // Self-reference to parent video
+  clipSuggestions: jsonb("clip_suggestions"), // AI-suggested clips [{title, description, startMs, endMs, ...}]
   startSec: integer("start_sec"), // Clip start time in seconds
   endSec: integer("end_sec"), // Clip end time in seconds
   hashtags: text("hashtags"), // Comma-separated hashtags for the clip
@@ -187,6 +192,19 @@ export type InsertSearchQuery = z.infer<typeof insertSearchQuerySchema>;
 export const businessTypeEnum = ["ideal_customer", "competitor", "partnering_prospect"] as const;
 export type BusinessType = typeof businessTypeEnum[number];
 
+// AI model preferences schema for client businesses
+export const aiModelPreferencesSchema = z.object({
+  swotModel: z.string().optional(), // Model ID for SWOT analysis
+  preferredTier: z.enum(["free", "budget", "midTier", "premium"]).optional(),
+  customModels: z.array(z.object({
+    id: z.string(),
+    name: z.string(),
+    useCase: z.string(),
+  })).optional(),
+});
+
+export type AiModelPreferences = z.infer<typeof aiModelPreferencesSchema>;
+
 export const clientBusinesses = pgTable("client_businesses", {
   id: serial("id").primaryKey(),
   userId: varchar("user_id").references(() => users.id).notNull(),
@@ -199,6 +217,7 @@ export const clientBusinesses = pgTable("client_businesses", {
   city: text("city"),
   state: text("state"),
   notes: text("notes"),
+  aiPreferences: jsonb("ai_preferences").$type<AiModelPreferences>(),
   isActive: boolean("is_active").default(true),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
@@ -381,10 +400,23 @@ export type InsertLead = z.infer<typeof insertLeadSchema>;
 export const swotItemSchema = z.object({
   text: z.string(),
   source: z.string().optional(),
+  sourceUrl: z.string().optional(),
   confidence: z.enum(["low", "medium", "high"]).optional(),
+  reasoning: z.string().optional(),
+});
+
+// Source reference schema for SWOT analysis
+export const swotSourceSchema = z.object({
+  url: z.string(),
+  title: z.string(),
+  description: z.string().optional(),
+  accessedAt: z.string().optional(),
 });
 
 export type SwotItem = z.infer<typeof swotItemSchema>;
+
+// Source type for SWOT analysis
+export type SwotSource = z.infer<typeof swotSourceSchema>;
 
 // Leads SWOT analyses table (for competitor analysis - different from workbook SWOT)
 export const leadsSwotAnalyses = pgTable("swot_analyses", {
@@ -396,10 +428,12 @@ export const leadsSwotAnalyses = pgTable("swot_analyses", {
   opportunities: jsonb("opportunities").$type<SwotItem[]>(),
   threats: jsonb("threats").$type<SwotItem[]>(),
   summary: text("summary"),
+  sources: jsonb("sources").$type<SwotSource[]>(),
+  verificationNotes: text("verification_notes"),
   modelUsed: text("model_used"),
   leadsAnalyzed: integer("leads_analyzed").default(0),
-  status: text("status", { 
-    enum: ["pending", "generating", "completed", "error"] 
+  status: text("status", {
+    enum: ["pending", "generating", "completed", "error"]
   }).default("pending").notNull(),
   errorMessage: text("error_message"),
   createdAt: timestamp("created_at").defaultNow(),

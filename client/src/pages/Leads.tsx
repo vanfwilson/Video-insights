@@ -80,11 +80,26 @@ export default function Leads() {
     mutationFn: async (data: typeof formData) => {
       return apiRequest("POST", "/api/leads/clients", data);
     },
-    onSuccess: () => {
+    onSuccess: async (data: any) => {
       queryClient.invalidateQueries({ queryKey: ["/api/leads/clients"] });
       setAddDialogOpen(false);
       resetForm();
-      toast({ title: "Client business added successfully" });
+      toast({ title: "Client business added - starting research...", description: "Analyzing local businesses via n8n" });
+
+      // Auto-trigger n8n research after creating client
+      if (data?.id) {
+        try {
+          await apiRequest("POST", `/api/leads/clients/${data.id}/search`, {
+            searchTypes: ["ideal_customer", "competitor", "partner"],
+            verifyEmails: false,
+          });
+          toast({ title: "Research started", description: "n8n is analyzing local business data" });
+          // Expand the newly created client to show progress
+          setExpandedClient(data.id);
+        } catch (err: any) {
+          toast({ title: "Research trigger failed", description: err.message, variant: "destructive" });
+        }
+      }
     },
     onError: (error: any) => {
       toast({ title: "Failed to add client", description: error.message, variant: "destructive" });

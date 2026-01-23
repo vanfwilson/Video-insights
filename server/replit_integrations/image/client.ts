@@ -46,6 +46,50 @@ export async function generateImageWithGemini(prompt: string): Promise<string> {
 }
 
 /**
+ * Generate an image using Stable Diffusion via Hugging Face Inference API.
+ * Free tier available - uses SDXL model for high quality images.
+ */
+export async function generateImageWithStableDiffusion(prompt: string): Promise<string> {
+  const hfToken = process.env.HUGGINGFACE_API_KEY;
+  if (!hfToken) {
+    throw new Error("HUGGINGFACE_API_KEY not configured");
+  }
+
+  console.log(`[Stable Diffusion] Generating with prompt: ${prompt.substring(0, 100)}...`);
+
+  // Use SDXL model - high quality, free tier
+  const model = process.env.STABLE_DIFFUSION_MODEL || "stabilityai/stable-diffusion-xl-base-1.0";
+
+  const response = await fetch(`https://api-inference.huggingface.co/models/${model}`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${hfToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      inputs: prompt,
+      parameters: {
+        width: 1024,
+        height: 1024,
+        num_inference_steps: 30,
+        guidance_scale: 7.5,
+      },
+    }),
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Hugging Face API error: ${response.status} - ${errorText}`);
+  }
+
+  const imageBlob = await response.arrayBuffer();
+  const base64 = Buffer.from(imageBlob).toString("base64");
+
+  console.log(`[Stable Diffusion] Successfully generated image`);
+  return base64;
+}
+
+/**
  * Generate an image and return as Buffer.
  * Uses gpt-image-1 model via Replit AI Integrations.
  */

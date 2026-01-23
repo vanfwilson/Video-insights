@@ -2,7 +2,8 @@ import type { Express } from "express";
 import express from "express";
 import { createServer, type Server } from "http";
 import { storage } from "./storage";
-import { setupClerkAuth, isAuthenticated, getUserId, getUserFromDb, upsertUserToDb, getClerkClientForRequest } from "./clerkAuth";
+// Use database auth instead of Clerk
+import { setupDbAuth, isAuthenticated, getUserId, getUserFromDb, upsertUserToDb, requireAdmin, requireSuperadmin, requirePickoneRole } from "./dbAuth";
 import { registerChatRoutes } from "./replit_integrations/chat";
 import { registerImageRoutes, openai as openaiClient } from "./replit_integrations/image";
 import { api } from "@shared/routes";
@@ -11,65 +12,59 @@ import multer from "multer";
 import fs from "fs";
 import path from "path";
 import axios from "axios";
+import { generateVerifiedSwotAnalysis, SWOT_MODEL, OPENROUTER_MODELS, getModelInfo, openrouter } from "./services/openrouter";
+import { generateSwotReportHtml } from "./services/pdfGenerator";
 import { db } from "./db";
-import { videos, users, type UserRole } from "@shared/schema";
+import { videos, users, companies, userSocialAccounts, type UserRole } from "@shared/schema";
 import { eq } from "drizzle-orm";
 import { exec } from "child_process";
 import { promisify } from "util";
 
 const execAsync = promisify(exec);
 
-// Configure Multer
-const upload = multer({ 
+// Configure Multer - 4GB limit for large video files (Zoom recordings, etc.)
+const upload = multer({
   dest: 'uploads/',
-  limits: { fileSize: 500 * 1024 * 1024 } // 500MB limit
+  limits: { fileSize: 4 * 1024 * 1024 * 1024 } // 4GB limit
 });
+
+// Video enhancement presets for Zoom calls and low-quality recordings
+const VIDEO_ENHANCEMENT_PRESETS = {
+  // Light enhancement - subtle improvements without artifacts
+  light: {
+    name: "Light Enhancement",
+    description: "Subtle sharpening and noise reduction for slightly soft video",
+    filters: "unsharp=3:3:0.5:3:3:0.0,hqdn3d=2:2:3:3"
+  },
+  // Standard enhancement - good for typical Zoom calls
+  standard: {
+    name: "Standard Enhancement",
+    description: "Balanced sharpening, noise reduction, and contrast for Zoom calls",
+    filters: "unsharp=5:5:1.0:5:5:0.0,hqdn3d=4:4:6:6,eq=brightness=0.02:contrast=1.1:saturation=1.1"
+  },
+  // Heavy enhancement - for very poor quality video
+  heavy: {
+    name: "Heavy Enhancement",
+    description: "Strong enhancement for very low quality recordings",
+    filters: "unsharp=7:7:1.5:7:7:0.0,hqdn3d=6:6:9:9,eq=brightness=0.04:contrast=1.2:saturation=1.2"
+  },
+  // Audio focus - prioritize audio quality, minimal video changes
+  audio_focus: {
+    name: "Audio Focus",
+    description: "Light video enhancement with audio normalization",
+    filters: "unsharp=3:3:0.3:3:3:0.0",
+    audioFilters: "loudnorm=I=-16:TP=-1.5:LRA=11"
+  }
+};
 
 export async function registerRoutes(
   httpServer: Server,
   app: Express
 ): Promise<Server> {
-  // 0. Clerk config endpoint (public - publishable keys are safe to expose)
-  // Always uses production keys - add Replit preview URL to Clerk's allowed origins
-  app.get("/api/clerk-config", (req, res) => {
-    const publishableKey = process.env.CLERK_PUBLISHABLE_KEY;
-    res.json({ publishableKey });
-  });
+  // 1. Setup Database Auth (login/register/logout endpoints)
+  setupDbAuth(app);
 
-  // 1. Setup Clerk Auth
-  setupClerkAuth(app);
-  
-  // 2. Auth Routes for Clerk
-  app.get("/api/auth/user", isAuthenticated, async (req, res) => {
-    try {
-      const userId = getUserId(req);
-      if (!userId) {
-        return res.status(401).json({ message: "Unauthorized" });
-      }
-      
-      // Get Clerk user and sync to database (use appropriate client for domain)
-      const client = getClerkClientForRequest(req);
-      const clerkUser = await client.users.getUser(userId);
-      
-      await upsertUserToDb({
-        id: clerkUser.id,
-        email: clerkUser.primaryEmailAddress?.emailAddress || null,
-        firstName: clerkUser.firstName,
-        lastName: clerkUser.lastName,
-        profileImageUrl: clerkUser.imageUrl,
-      });
-      
-      // Get user from our database (includes role)
-      const dbUser = await getUserFromDb(userId);
-      
-      res.json(dbUser);
-    } catch (error) {
-      console.error("Error fetching user:", error);
-      res.status(500).json({ message: "Failed to fetch user" });
-    }
-  });
-
-  // 3. Setup AI Integrations
+  // 2. Setup AI Integrations
   registerChatRoutes(app);
   registerImageRoutes(app);
 
@@ -187,35 +182,41 @@ export async function registerRoutes(
       const transcript = video.transcript;
       
       // Analyze the beginning of the transcript for start point
-      const startCompletion = await openaiClient.chat.completions.create({
-        model: "gpt-4o",
+      const startCompletion = await openrouter.chat.completions.create({
+        model: "deepseek/deepseek-chat",
         messages: [
-          { 
-            role: "system", 
-            content: `You are an expert at analyzing video transcripts to find where the educational/valuable content begins.
+          {
+            role: "system",
+            content: `You analyze SRT transcripts to find where educational content begins.
 
-Your task is to identify the timestamp where the ACTUAL educational or data-driven content starts - NOT where talking starts, but where the VALUE begins.
+TRANSCRIPT FORMAT (SRT):
+Each entry has: sequence number, timestamp line "HH:MM:SS,mmm --> HH:MM:SS,mmm", then text.
+Example: "00:01:59,320 --> 00:02:02,080" means starts at 1 minute 59 seconds 320 milliseconds.
 
-Skip over ALL of these:
-- Technical setup: "can you hear me?", "testing", "let me share my screen"
-- Waiting: "we'll give people a minute to join", "waiting for a few more"
-- Small talk: "how was your weekend?", casual conversation
-- Speaker introductions: "I'm John from Company X, I've been doing this for 20 years"
-- Company introductions: "Today we have the team from ABC Corp joining us"
-- Agenda reading: "Today we're going to cover X, Y, and Z" (unless this IS the start of content)
-- Welcomes and thank yous: "Thanks everyone for joining", "Welcome to today's webinar"
+YOUR TASK: Find the FIRST timestamp where actual teaching/valuable content starts.
 
-The REAL educational content typically starts when:
-- The presenter starts teaching actual concepts or sharing data
-- Charts, statistics, or specific information is being discussed
-- The "meat" of the presentation begins (after all introductions)
-- The first substantive point or lesson begins
-- Training or educational material starts being delivered
+SKIP ALL OF THIS (it's filler):
+- Waiting for people: "we'll give people a minute", "waiting for a few more"
+- Small talk: "how's your day", casual conversation
+- Technical setup: "can you hear me", "let me share my screen"
+- Intros: "I'm John from Company X", speaker backgrounds
+- Generic welcomes: "Thanks for joining", "Welcome everyone"
 
-Return JSON with:
-- suggestedStartMs: timestamp in milliseconds where valuable content begins
-- reason: brief explanation (what was being skipped and why this point was chosen)
-- confidence: low/medium/high based on how clear the transition is`
+CONTENT STARTS WHEN the presenter says something like:
+- "Today we're going to talk about [TOPIC]" - THIS IS THE START
+- "Let's dive into..." or "So the first thing..."
+- Teaching actual concepts, not just agenda/housekeeping
+
+HOW TO CONVERT TIMESTAMP TO MILLISECONDS:
+00:01:59,320 = (0*3600000) + (1*60000) + (59*1000) + 320 = 119320 milliseconds
+
+Return JSON:
+{
+  "suggestedStartMs": <milliseconds as integer>,
+  "timestamp": "<the HH:MM:SS from the SRT entry you chose>",
+  "reason": "<what filler was skipped, what content starts here>",
+  "confidence": "low|medium|high"
+}`
           },
           { 
             role: "user", 
@@ -265,36 +266,52 @@ Return JSON with:
       // Analyze the end portion of the transcript
       const endPortion = transcript.substring(Math.max(0, transcriptLength - 15000));
       
-      const endCompletion = await openaiClient.chat.completions.create({
-        model: "gpt-4o",
+      const endCompletion = await openrouter.chat.completions.create({
+        model: "deepseek/deepseek-chat",
         messages: [
-          { 
-            role: "system", 
-            content: `You are an expert at analyzing video transcripts to find where the educational content ends and non-essential closing content begins.
+          {
+            role: "system",
+            content: `You analyze SRT transcripts to find where educational content ENDS.
 
-Your task is to identify where the valuable educational content ENDS, so the video can be trimmed to remove:
-- Sales pitches: pricing discussions, "special offers", "sign up now"
-- Call to action closing: "visit our website", "schedule a demo", "contact us"
-- Q&A wrap-up: If there's useful Q&A keep it, but skip "thanks for the questions"
-- Closing pleasantries: "thanks everyone", "have a great day", "bye everyone"
-- Next steps/housekeeping: "we'll send the slides", "recording will be available"
+TRANSCRIPT FORMAT (SRT):
+Each entry has: sequence number, timestamp line "HH:MM:SS,mmm --> HH:MM:SS,mmm", then text.
+Example: "00:55:30,000 --> 00:55:35,000" means 55 minutes 30 seconds.
 
-The educational content typically ENDS when:
-- The teaching/training portion is complete
-- The presenter transitions to "selling" mode
-- Pricing or packages are discussed
-- The Q&A ends and wrap-up begins
-- Closing thank-yous start
+YOUR TASK: Find the LAST timestamp of valuable content (before filler/closing).
 
-Return JSON with:
-- suggestedEndMs: timestamp in milliseconds where to cut (before the non-essential closing)
-- reason: brief explanation of what content would be cut
-- confidence: low/medium/high
-- shouldTrim: true if there's content worth cutting, false if video should go to the natural end`
+CUT ALL OF THIS (it's closing filler):
+- Sales pitches: pricing, "special offers", "sign up now"
+- CTAs: "visit our website", "schedule a demo", "contact us"
+- Closing pleasantries: "thanks everyone", "have a great day", "bye"
+- Housekeeping: "we'll send the slides", "recording will be available"
+- Q&A wrap-up: "thanks for the questions", "any final questions?"
+
+CONTENT ENDS WHEN presenter transitions from teaching to:
+- Selling/pricing
+- Thank-yous and goodbyes
+- "That's all for today" type statements
+
+HOW TO CONVERT TIMESTAMP TO MILLISECONDS:
+00:55:30,500 = (0*3600000) + (55*60000) + (30*1000) + 500 = 3330500 milliseconds
+
+IMPORTANT: A 1-hour video is about 3,600,000 milliseconds. Never return values over that for a 1-hour video.
+
+Return JSON:
+{
+  "suggestedEndMs": <milliseconds as integer, or null if no trim needed>,
+  "timestamp": "<the HH:MM:SS from the SRT entry you chose, or null>",
+  "reason": "<what closing content would be cut>",
+  "confidence": "low|medium|high",
+  "shouldTrim": true/false
+}`
           },
-          { 
-            role: "user", 
-            content: `Analyze this transcript ending to find where the educational content ends:\n\n${endPortion}`
+          {
+            role: "user",
+            content: `Video duration: ${video.durationMs ? Math.round(video.durationMs / 60000) + ' minutes' : 'unknown'} (${video.durationMs || 0} ms)
+
+Analyze this transcript ending to find where the educational content ends:
+
+${endPortion}`
           }
         ],
         response_format: { type: "json_object" }
@@ -318,14 +335,147 @@ Return JSON with:
     }
   });
 
-  // Save trim times
+  // AI Suggest Clips - analyzes transcript to suggest shorter clip segments
+  app.post("/api/videos/:id/suggest-clips", isAuthenticated, async (req: any, res) => {
+    const id = Number(req.params.id);
+    const video = await storage.getVideo(id);
+    if (!video) return res.status(404).json({ message: "Video not found" });
+    if (!video.transcript) return res.status(400).json({ message: "No transcript available" });
+
+    try {
+      const transcript = video.transcript;
+      const durationMs = video.durationMs || 3600000; // Default 1 hour if unknown
+
+      const completion = await openrouter.chat.completions.create({
+        model: "deepseek/deepseek-chat",
+        messages: [
+          {
+            role: "system",
+            content: `You analyze video transcripts to suggest standalone clips that would work well as separate short-form content (1-5 minutes each).
+
+TRANSCRIPT FORMAT (SRT):
+Each entry has: sequence number, timestamp line "HH:MM:SS,mmm --> HH:MM:SS,mmm", then text.
+
+YOUR TASK: Find 3-5 segments that could be extracted as standalone clips. Each clip should:
+- Be self-contained with a clear beginning and end
+- Cover a single topic, story, tip, or insight
+- Be engaging enough to stand alone without context
+- Be 1-5 minutes in length (ideal for social media)
+
+Good clips are often:
+- A complete story or anecdote
+- A single actionable tip or lesson
+- An interesting insight or surprising fact
+- A compelling example or case study
+- A memorable quote or statement
+
+HOW TO CONVERT TIMESTAMP TO MILLISECONDS:
+00:05:30,000 = (0*3600000) + (5*60000) + (30*1000) + 0 = 330000 milliseconds
+
+Return JSON:
+{
+  "clips": [
+    {
+      "title": "Suggested title for this clip (catchy, YouTube-style)",
+      "description": "Brief description of what this clip covers",
+      "startMs": <start in milliseconds>,
+      "endMs": <end in milliseconds>,
+      "startTime": "HH:MM:SS",
+      "endTime": "HH:MM:SS",
+      "hook": "The attention-grabbing first line or moment",
+      "topics": ["topic1", "topic2"]
+    }
+  ]
+}`
+          },
+          {
+            role: "user",
+            content: `Video duration: ${Math.round(durationMs / 60000)} minutes
+
+Analyze this transcript and suggest 3-5 standalone clips:
+
+${transcript.substring(0, 30000)}`
+          }
+        ],
+        response_format: { type: "json_object" }
+      });
+
+      const content = completion.choices[0]?.message?.content;
+      if (content) {
+        const result = JSON.parse(content);
+
+        // Store suggestions in video record
+        await storage.updateVideo(id, {
+          clipSuggestions: result.clips || []
+        });
+
+        res.json({ clips: result.clips || [] });
+      } else {
+        res.status(500).json({ message: "AI analysis failed" });
+      }
+    } catch (err) {
+      console.error("Clip suggestion error:", err);
+      res.status(500).json({ message: "Failed to suggest clips" });
+    }
+  });
+
+  // Create a clip from a parent video
+  app.post("/api/videos/:id/create-clip", isAuthenticated, async (req: any, res) => {
+    const parentId = Number(req.params.id);
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+    const parentVideo = await storage.getVideo(parentId);
+    if (!parentVideo) return res.status(404).json({ message: "Parent video not found" });
+    if (parentVideo.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+    const { startMs, endMs, title, description } = req.body;
+
+    if (typeof startMs !== 'number' || typeof endMs !== 'number') {
+      return res.status(400).json({ message: "startMs and endMs are required" });
+    }
+
+    try {
+      // Recalculate transcript timestamps to start at 0
+      let clippedTranscript = "";
+      if (parentVideo.transcript) {
+        clippedTranscript = extractAndRebaseTranscript(parentVideo.transcript, startMs, endMs);
+      }
+
+      // Create new video record as a clip
+      const clipVideo = await storage.createVideo({
+        userId,
+        originalFilename: `[Clip] ${parentVideo.originalFilename || 'Untitled'}`,
+        storagePath: parentVideo.storagePath, // Same source file
+        status: "ready_to_edit",
+        title: title || `Clip from ${parentVideo.title || 'Untitled'}`,
+        description: description || "",
+        transcript: clippedTranscript,
+        trimStartMs: startMs,
+        trimEndMs: endMs,
+        durationMs: endMs - startMs,
+        parentVideoId: parentId,
+        thumbnailUrl: parentVideo.thumbnailUrl,
+        tags: parentVideo.tags,
+        privacyStatus: "private",
+      });
+
+      console.log(`[Clip] Created clip ${clipVideo.id} from parent ${parentId} (${startMs}ms - ${endMs}ms)`);
+      res.json(clipVideo);
+    } catch (err) {
+      console.error("Create clip error:", err);
+      res.status(500).json({ message: "Failed to create clip" });
+    }
+  });
+
+  // Save trim times and optionally regenerate metadata for trimmed portion
   app.patch("/api/videos/:id/trim", async (req, res) => {
     const id = Number(req.params.id);
     const video = await storage.getVideo(id);
     if (!video) return res.status(404).json({ message: "Video not found" });
 
-    const { trimStartMs, trimEndMs } = req.body;
-    
+    const { trimStartMs, trimEndMs, regenerateMetadata } = req.body;
+
     // Validate trim times
     if (trimStartMs !== undefined && trimStartMs !== null) {
       if (typeof trimStartMs !== 'number' || trimStartMs < 0) {
@@ -341,11 +491,149 @@ Return JSON with:
       }
     }
 
-    const updated = await storage.updateVideo(id, { 
-      trimStartMs: trimStartMs ?? null, 
-      trimEndMs: trimEndMs ?? null 
+    const updated = await storage.updateVideo(id, {
+      trimStartMs: trimStartMs ?? null,
+      trimEndMs: trimEndMs ?? null
     });
+
+    // If requested and we have a transcript, regenerate metadata for the trimmed portion
+    if (regenerateMetadata && video.transcript) {
+      console.log(`[Trim] Regenerating metadata for video ${id} with new trim times`);
+      // Get trimmed transcript (based on SRT timestamps)
+      const trimmedTranscript = trimTranscriptToRange(video.transcript, trimStartMs || 0, trimEndMs || video.durationMs || Infinity);
+      // Regenerate metadata in background
+      generateMetadata(id, trimmedTranscript).catch(err => {
+        console.error(`[Trim] Failed to regenerate metadata for video ${id}:`, err.message);
+      });
+    }
+
     res.json(updated);
+  });
+
+  // Helper function to trim SRT transcript to a time range
+  function trimTranscriptToRange(srt: string, startMs: number, endMs: number): string {
+    const lines = srt.split('\n');
+    const result: string[] = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      // Look for timestamp line
+      const timestampMatch = lines[i]?.match(/(\d{2}):(\d{2}):(\d{2}),(\d{3}) --> (\d{2}):(\d{2}):(\d{2}),(\d{3})/);
+
+      if (timestampMatch) {
+        const captionStartMs = parseInt(timestampMatch[1]) * 3600000 + parseInt(timestampMatch[2]) * 60000 +
+                               parseInt(timestampMatch[3]) * 1000 + parseInt(timestampMatch[4]);
+        const captionEndMs = parseInt(timestampMatch[5]) * 3600000 + parseInt(timestampMatch[6]) * 60000 +
+                             parseInt(timestampMatch[7]) * 1000 + parseInt(timestampMatch[8]);
+
+        // Include caption if it overlaps with the trim range
+        if (captionEndMs > startMs && captionStartMs < endMs) {
+          // Include the index line before timestamp if present
+          if (i > 0 && /^\d+$/.test(lines[i-1]?.trim() || '')) {
+            result.push(lines[i-1]);
+          }
+          result.push(lines[i]); // timestamp line
+          // Include text lines until empty line or next timestamp
+          i++;
+          while (i < lines.length && lines[i]?.trim() && !lines[i]?.match(/^\d+$/)) {
+            result.push(lines[i]);
+            i++;
+          }
+          result.push(''); // Empty line separator
+        } else {
+          i++;
+        }
+      } else {
+        i++;
+      }
+    }
+
+    return result.join('\n');
+  }
+
+  // ========== VIDEO ENHANCEMENT ROUTES ==========
+
+  // Get available enhancement presets
+  app.get("/api/videos/enhancement-presets", isAuthenticated, async (req, res) => {
+    res.json(VIDEO_ENHANCEMENT_PRESETS);
+  });
+
+  // Get video quality metrics
+  app.get("/api/videos/:id/quality-metrics", isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+    try {
+      const id = Number(req.params.id);
+      const video = await storage.getVideo(id);
+      if (!video) return res.status(404).json({ message: "Video not found" });
+      if (video.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      const metrics = await getVideoQualityMetrics(video.storagePath);
+      res.json(metrics);
+    } catch (err) {
+      console.error("Quality metrics error:", err);
+      res.status(500).json({ message: "Failed to get quality metrics" });
+    }
+  });
+
+  // Enhance video quality (for Zoom calls, low-quality recordings)
+  app.post("/api/videos/:id/enhance", isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+    try {
+      const id = Number(req.params.id);
+      const video = await storage.getVideo(id);
+      if (!video) return res.status(404).json({ message: "Video not found" });
+      if (video.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      const { preset = 'standard' } = req.body;
+
+      // Validate preset
+      if (!VIDEO_ENHANCEMENT_PRESETS[preset as keyof typeof VIDEO_ENHANCEMENT_PRESETS]) {
+        return res.status(400).json({
+          message: "Invalid preset",
+          availablePresets: Object.keys(VIDEO_ENHANCEMENT_PRESETS)
+        });
+      }
+
+      // Generate output path
+      const inputPath = video.storagePath;
+      const timestamp = Date.now();
+      const outputPath = `uploads/enhanced_${id}_${preset}_${timestamp}.mp4`;
+
+      // Start enhancement in background
+      res.json({
+        message: "Video enhancement started",
+        preset,
+        estimatedTime: "This may take several minutes depending on video length"
+      });
+
+      // Process in background
+      try {
+        console.log(`[Enhancement] Starting ${preset} enhancement for video ${id}`);
+        await enhanceVideo(inputPath, outputPath, preset as keyof typeof VIDEO_ENHANCEMENT_PRESETS);
+
+        // Update video with new enhanced path (backup original)
+        const originalPath = video.storagePath;
+        await storage.updateVideo(id, {
+          storagePath: outputPath,
+          // Store original path in metadata or a backup field if needed
+        });
+
+        console.log(`[Enhancement] Completed for video ${id}. Original: ${originalPath}, Enhanced: ${outputPath}`);
+      } catch (enhanceError) {
+        console.error(`[Enhancement] Failed for video ${id}:`, enhanceError);
+        // Clean up failed output file
+        try {
+          await fs.promises.unlink(outputPath);
+        } catch {}
+      }
+    } catch (err) {
+      console.error("Enhancement error:", err);
+      res.status(500).json({ message: "Failed to start enhancement" });
+    }
   });
 
   // ========== CLIP ROUTES ==========
@@ -586,46 +874,173 @@ Respond with a JSON object: { "clips": [...] }`;
             let imageBuffer: Buffer;
             
             if (speakerFilePath) {
-                // Use OpenAI's image EDIT API to incorporate the speaker image directly
-                console.log(`[Image Gen] Using OpenAI edit API with speaker image: ${speakerFilePath}`);
-                
-                const { editImages } = await import('./replit_integrations/image/client');
+                // Send speaker image to Gemini and ask it to create a hyper-realistic thumbnail
+                // featuring THAT person in the described scene
+                console.log(`[Image Gen] Creating photorealistic thumbnail with speaker: ${speakerFilePath}`);
+
                 const sharp = (await import('sharp')).default;
-                
-                // Convert speaker image to PNG for the API
-                const pngPath = path.join('uploads', `temp_speaker_${Date.now()}.png`);
-                await sharp(speakerFilePath).png().toFile(pngPath);
-                
-                // Use the edit API - it will incorporate the uploaded image into the scene
-                const editPrompt = `Create a professional YouTube thumbnail. 
-The attached image shows the speaker/host of this video. 
-Incorporate this person prominently into a scene about: ${prompt}
-Make it look like a professional, eye-catching YouTube thumbnail with the speaker visible.`;
-                
-                imageBuffer = await editImages([pngPath], editPrompt);
-                
-                // Clean up temp file
-                fs.unlinkSync(pngPath);
-                
-                console.log(`[Image Gen] Edit API returned image: ${imageBuffer.length} bytes`);
+                const { openrouter } = await import('./services/openrouter');
+
+                // Read and convert speaker image to base64
+                const speakerImageBuffer = fs.readFileSync(speakerFilePath);
+                const speakerB64 = speakerImageBuffer.toString('base64');
+
+                // Detect image type
+                const speakerMeta = await sharp(speakerImageBuffer).metadata();
+                const mimeType = speakerMeta.format === 'png' ? 'image/png' : 'image/jpeg';
+
+                console.log(`[Image Gen] Speaker image: ${speakerMeta.width}x${speakerMeta.height} ${mimeType}`);
+
+                // Warn if image is too small for good AI recreation
+                const minDimension = Math.min(speakerMeta.width || 0, speakerMeta.height || 0);
+                if (minDimension < 256) {
+                    console.log(`[Image Gen] WARNING: Speaker image is small (${minDimension}px). Recommend 512x512+ for better likeness recreation.`);
+                }
+
+                // Extract the text overlay and subtitle from the prompt if present
+                const textOverlayMatch = prompt.match(/TEXT OVERLAY:\s*"([^"]+)"/i);
+                const textOverlay = textOverlayMatch ? textOverlayMatch[1] : "";
+                const subtitleMatch = prompt.match(/SUBTITLE:\s*"([^"]+)"/i);
+                const subtitle = subtitleMatch ? subtitleMatch[1] : "";
+
+                // Create the prompt for Gemini - ask it to reimagine this person in thumbnail style
+                const reimaginePrompt = `You are creating a YouTube thumbnail. Look at this person's photo and create a NEW hyper-realistic image of THIS SAME PERSON in a dramatic thumbnail style.
+
+IMPORTANT: The generated image must feature the SAME PERSON from the reference photo - same face, same features, same identity. Transform them into a professional YouTube thumbnail.
+
+Style requirements:
+- Hyper-realistic, 8K quality
+- Dramatic, high-contrast lighting (like studio lighting)
+- Vibrant, bold colors
+- Close-up or medium shot
+- The person should be wearing business casual clothing (no ties or formal suits)
+- Expressive facial expression matching the mood
+- 16:9 aspect ratio
+- Professional YouTube thumbnail aesthetic
+
+Scene/mood from the video: ${prompt.replace(/TEXT OVERLAY:.*$/i, '').replace(/SUBTITLE:.*$/i, '').trim()}
+
+TEXT ON THE THUMBNAIL:
+${textOverlay ? `1. MAIN TEXT (large, bold, white/yellow with dark outline): "${textOverlay}"` : ''}
+${subtitle ? `2. SUBTITLE (smaller text below the main text, white with dark outline): "${subtitle}"` : ''}
+
+${textOverlay && subtitle ? `Layout example:
+   "${textOverlay}" (BIG, BOLD)
+   "${subtitle}" (smaller, below)` : ''}
+
+Create a scroll-stopping thumbnail featuring this person with the text rendered on the image.`;
+
+                try {
+                    const response = await openrouter.chat.completions.create({
+                        model: "google/gemini-2.5-flash-image",
+                        messages: [
+                            {
+                                role: "user",
+                                content: [
+                                    {
+                                        type: "image_url",
+                                        image_url: {
+                                            url: `data:${mimeType};base64,${speakerB64}`
+                                        }
+                                    },
+                                    {
+                                        type: "text",
+                                        text: reimaginePrompt
+                                    }
+                                ]
+                            }
+                        ],
+                        // @ts-ignore - OpenRouter extension
+                        modalities: ["image", "text"],
+                        // @ts-ignore
+                        image_config: {
+                            aspect_ratio: "16:9",
+                            image_size: "1K"
+                        }
+                    });
+
+                    const message = response.choices[0]?.message;
+
+                    // Extract image from response
+                    // @ts-ignore
+                    if (message?.images && Array.isArray(message.images) && message.images.length > 0) {
+                        // @ts-ignore
+                        const imageData = message.images[0];
+                        if (imageData?.image_url?.url) {
+                            const base64Match = imageData.image_url.url.match(/data:image\/[^;]+;base64,(.+)/);
+                            if (base64Match) {
+                                imageBuffer = Buffer.from(base64Match[1], 'base64');
+                                console.log(`[Image Gen] Successfully generated photorealistic thumbnail with speaker`);
+                            }
+                        }
+                    }
+
+                    if (!imageBuffer) {
+                        throw new Error("No image in Gemini response");
+                    }
+                } catch (geminiErr: any) {
+                    console.log(`[Image Gen] Gemini with speaker failed: ${geminiErr.message}, falling back to standard generation`);
+
+                    // Fallback: generate without speaker reference
+                    const { generateImageWithOpenRouter } = await import('./services/openrouter');
+                    const bgB64 = await generateImageWithOpenRouter(prompt);
+                    imageBuffer = Buffer.from(bgB64, 'base64');
+                }
             } else {
                 // No speaker image - just generate a background
                 console.log(`[Image Gen] No speaker image, generating with text prompt only`);
                 
                 let bgB64: string | undefined;
+
+                // 1. Try OpenRouter with Gemini image model (free tier)
                 try {
-                    const { generateImageWithGemini } = await import('./replit_integrations/image/client');
-                    bgB64 = await generateImageWithGemini(prompt);
-                } catch (geminiErr: any) {
-                    console.log(`[Image Gen] Gemini failed, falling back to OpenAI: ${geminiErr.message}`);
-                    const bgResponse = await openaiClient.images.generate({
-                        model: "gpt-image-1",
-                        prompt: prompt,
-                        size: "1024x1024",
-                    });
-                    bgB64 = bgResponse.data?.[0]?.b64_json;
+                    const { generateImageWithOpenRouter } = await import('./services/openrouter');
+                    bgB64 = await generateImageWithOpenRouter(prompt);
+                    console.log(`[Image Gen] Successfully generated with OpenRouter Gemini`);
+                } catch (openRouterErr: any) {
+                    console.log(`[Image Gen] OpenRouter Gemini failed: ${openRouterErr.message}, trying Hugging Face...`);
+
+                    // 2. Try Hugging Face Stable Diffusion as fallback
+                    try {
+                        const { generateImageWithStableDiffusion } = await import('./replit_integrations/image/client');
+                        bgB64 = await generateImageWithStableDiffusion(prompt);
+                        console.log(`[Image Gen] Successfully generated with Hugging Face`);
+                    } catch (hfErr: any) {
+                        console.log(`[Image Gen] Hugging Face failed: ${hfErr.message}, extracting video frame...`);
+
+                        // 3. Extract video frame as final fallback
+                        try {
+                            const video = await storage.getVideo(id);
+                            if (video?.storagePath && fs.existsSync(video.storagePath)) {
+                                const frameTime = video.trimStartMs ? Math.floor(video.trimStartMs / 1000) + 5 : 10;
+                                const tempFramePath = `/tmp/frame_${id}_${Date.now()}.png`;
+
+                                await new Promise<void>((resolve, reject) => {
+                                    const ffmpeg = require('child_process').spawn('ffmpeg', [
+                                        '-ss', String(frameTime),
+                                        '-i', video.storagePath,
+                                        '-vframes', '1',
+                                        '-vf', 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2',
+                                        '-y',
+                                        tempFramePath
+                                    ]);
+                                    ffmpeg.on('close', (code: number) => code === 0 ? resolve() : reject(new Error(`ffmpeg exited with ${code}`)));
+                                    ffmpeg.on('error', reject);
+                                });
+
+                                if (fs.existsSync(tempFramePath)) {
+                                    const frameBuffer = fs.readFileSync(tempFramePath);
+                                    bgB64 = frameBuffer.toString('base64');
+                                    fs.unlinkSync(tempFramePath);
+                                    console.log(`[Image Gen] Extracted video frame at ${frameTime}s as thumbnail`);
+                                }
+                            }
+                        } catch (frameErr: any) {
+                            console.log(`[Image Gen] Frame extraction failed: ${frameErr.message}`);
+                        }
+                    }
                 }
-                
+
                 if (!bgB64) {
                     return res.status(500).json({ message: "Failed to generate image" });
                 }
@@ -740,13 +1155,17 @@ Make it look like a professional, eye-catching YouTube thumbnail with the speake
       }
       
       console.log(`[Confidentiality Check] Starting analysis for video ${videoId}`);
-      
+
+      // Use OpenRouter model for confidentiality analysis (configurable via env)
+      // Default to Llama 3.3 70B (free tier, open source, good accuracy)
+      const confidentialityModel = process.env.OPENROUTER_CONFIDENTIALITY_MODEL || "meta-llama/llama-3.3-70b-instruct";
+
       // Create the check record
       const check = await storage.createConfidentialityCheck({
         videoId,
         status: "running",
         triggeredBy: userId,
-        modelUsed: "gpt-4o"
+        modelUsed: confidentialityModel
       });
       
       // Update video status
@@ -764,12 +1183,19 @@ Flag content that contains:
 3. **Personal/Health Information (PII/PHI)**: Names of private individuals (not public figures), addresses, phone numbers, medical conditions, personal situations
 4. **Company Secrets**: Internal company names (especially clients/partners), undisclosed business relationships, internal project codenames, confidential agreements
 
+SEVERITY GUIDELINES (be precise):
+- **high**: Specific names, numbers, or identifiable details are mentioned (e.g., "we acquired Acme Corp", "$2M revenue", "John Smith's medical condition")
+- **medium**: Topic is discussed but details are vague (e.g., "we acquired a company" without naming it, "significant revenue growth" without numbers)
+- **low**: General discussion that could apply to any company (e.g., "companies often face acquisition challenges", generic business advice)
+
+IMPORTANT: If someone discusses a topic (like an acquisition or growth) but does NOT name specific companies, people, or numbers, mark it as **low** severity and note "no specific names/numbers given" in the reason.
+
 For each flagged segment, provide:
-- startTime: Approximate start time in HH:MM:SS format
-- endTime: Approximate end time in HH:MM:SS format
+- startTime: Start time in HH:MM:SS format (find the EXACT timestamp from the transcript)
+- endTime: End time in HH:MM:SS format (find the EXACT timestamp from the transcript)
 - category: One of "proprietary", "financial", "personal_health", "company_secret", "other"
-- severity: "low" (might be sensitive), "medium" (should review), "high" (definitely shouldn't publish)
-- reason: Brief explanation of why this content is flagged
+- severity: "low", "medium", or "high" (see guidelines above)
+- reason: Brief explanation including whether specific names/numbers were mentioned
 - confidence: 0.0-1.0 confidence score
 
 If the transcript appears safe for public publishing, return an empty segments array.
@@ -794,14 +1220,18 @@ Respond with JSON only:
 }`;
 
       try {
-        const response = await openaiClient.chat.completions.create({
-          model: "gpt-4o",
+        console.log(`[Confidentiality Check] Using model: ${confidentialityModel}`);
+
+        const response = await openrouter.chat.completions.create({
+          model: confidentialityModel,
           messages: [{ role: "user", content: prompt }],
-          response_format: { type: "json_object" },
           max_tokens: 3000,
         });
 
-        const content = response.choices[0]?.message?.content || "{}";
+        const rawContent = response.choices[0]?.message?.content || "{}";
+        // Extract JSON from response (some models include reasoning text before JSON)
+        const jsonMatch = rawContent.match(/\{[\s\S]*\}/);
+        const content = jsonMatch ? jsonMatch[0] : "{}";
         let parsed;
         try {
           parsed = JSON.parse(content);
@@ -885,10 +1315,98 @@ Respond with JSON only:
     }
   });
 
-  // Update confidentiality segment resolution status (admin only)
+  // Update confidentiality segment (times and/or resolution status)
   const updateSegmentResolutionSchema = z.object({
-    resolutionStatus: z.enum(["pending", "resolved", "ignored"]),
+    resolutionStatus: z.enum(["pending", "resolved", "ignored"]).optional(),
     resolutionNote: z.string().optional(),
+    startTime: z.string().optional(),
+    endTime: z.string().optional(),
+  });
+
+  app.patch('/api/videos/:id/confidentiality-check/segments/:segmentId', isAuthenticated, async (req: any, res) => {
+    try {
+      const userId = getUserId(req);
+      if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+      const videoId = Number(req.params.id);
+      const segmentId = req.params.segmentId;
+
+      // Verify video ownership
+      const video = await storage.getVideo(videoId);
+      if (!video) {
+        return res.status(404).json({ message: "Video not found" });
+      }
+      if (video.userId !== userId) {
+        return res.status(403).json({ message: "Access denied" });
+      }
+
+      // Get the latest check
+      const check = await storage.getLatestConfidentialityCheck(videoId);
+      if (!check) {
+        return res.status(404).json({ message: "No confidentiality check found for this video" });
+      }
+
+      // Validate request body
+      const parseResult = updateSegmentResolutionSchema.safeParse(req.body);
+      if (!parseResult.success) {
+        return res.status(400).json({ message: "Invalid request", errors: parseResult.error.errors });
+      }
+
+      const { resolutionStatus, resolutionNote, startTime, endTime } = parseResult.data;
+
+      // Find and update the segment
+      const segments = (check.segments as any[]) || [];
+      const segmentIndex = segments.findIndex((s: any) => s.id === segmentId);
+
+      if (segmentIndex === -1) {
+        return res.status(404).json({ message: "Segment not found" });
+      }
+
+      // Build update object
+      const segmentUpdate: any = { ...segments[segmentIndex] };
+
+      // Update times if provided
+      if (startTime !== undefined) {
+        segmentUpdate.startTime = startTime;
+      }
+      if (endTime !== undefined) {
+        segmentUpdate.endTime = endTime;
+      }
+
+      // Update resolution status if provided
+      if (resolutionStatus !== undefined) {
+        segmentUpdate.resolutionStatus = resolutionStatus;
+        segmentUpdate.resolutionNote = resolutionNote || null;
+        segmentUpdate.resolvedAt = resolutionStatus !== "pending" ? new Date().toISOString() : null;
+        segmentUpdate.resolvedBy = resolutionStatus !== "pending" ? userId : null;
+      }
+
+      segments[segmentIndex] = segmentUpdate;
+
+      // Update the check record
+      const updatedCheck = await storage.updateConfidentialityCheck(check.id, {
+        segments,
+      });
+
+      // Recalculate unresolved counts if resolution status changed
+      if (resolutionStatus !== undefined) {
+        const unresolvedSegments = segments.filter((s: any) => s.resolutionStatus === "pending");
+
+        // Update video confidentiality status if all segments resolved
+        if (unresolvedSegments.length === 0 && segments.length > 0) {
+          await storage.updateVideo(videoId, { confidentialityStatus: "resolved" });
+        } else if (unresolvedSegments.length > 0) {
+          await storage.updateVideo(videoId, { confidentialityStatus: "flagged" });
+        }
+      }
+
+      console.log(`[Confidentiality] Updated segment ${segmentId}`, { resolutionStatus, startTime, endTime });
+      res.json(updatedCheck);
+
+    } catch (error: any) {
+      console.error("Error updating segment resolution:", error);
+      res.status(500).json({ message: error.message || "Failed to update segment resolution" });
+    }
   });
 
   // ========== ADMIN ROUTES ==========
@@ -901,24 +1419,6 @@ Respond with JSON only:
       defaultChannelId: user?.defaultChannelId || null
     };
   }
-  
-  // Superadmin-only middleware (only vanwilson - user management)
-  const requireSuperadmin = async (req: any, res: any, next: any) => {
-    const userId = getUserId(req);
-    if (!userId) return res.status(401).json({ message: "Unauthorized" });
-    const { role } = await getUserWithRole(userId);
-    if (role !== 'superadmin') return res.status(403).json({ message: "Superadmin access required" });
-    next();
-  };
-  
-  // Admin-or-above middleware (superadmin or admin - can manage channels)
-  const requireAdmin = async (req: any, res: any, next: any) => {
-    const userId = getUserId(req);
-    if (!userId) return res.status(401).json({ message: "Unauthorized" });
-    const { role } = await getUserWithRole(userId);
-    if (role !== 'superadmin' && role !== 'admin') return res.status(403).json({ message: "Admin access required" });
-    next();
-  };
   
   // Get all users (superadmin only)
   app.get('/api/admin/users', requireSuperadmin, async (req, res) => {
@@ -1156,7 +1656,153 @@ Respond with JSON only:
       res.status(500).json({ message: "Failed to remove channel" });
     }
   });
-  
+
+  // ============================================
+  // COMPANY MANAGEMENT (superadmin only)
+  // ============================================
+
+  // Get all companies
+  app.get('/api/admin/companies', requireSuperadmin, async (req, res) => {
+    try {
+      const allCompanies = await storage.getAllCompanies();
+      res.json(allCompanies);
+    } catch (error) {
+      console.error("Error fetching companies:", error);
+      res.status(500).json({ message: "Failed to fetch companies" });
+    }
+  });
+
+  // Create a new company
+  app.post('/api/admin/companies', requireSuperadmin, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const { name, industry, description, address, city, state, zipCode, country, phone, email, website } = req.body;
+      if (!name) {
+        return res.status(400).json({ message: "Company name is required" });
+      }
+      const newCompany = await storage.createCompany({
+        name,
+        industry,
+        description,
+        address,
+        city,
+        state,
+        zipCode,
+        country: country || "USA",
+        phone,
+        email,
+        website,
+        ownerId: userId,
+      });
+      res.status(201).json(newCompany);
+    } catch (error) {
+      console.error("Error creating company:", error);
+      res.status(500).json({ message: "Failed to create company" });
+    }
+  });
+
+  // Update a company
+  app.patch('/api/admin/companies/:id', requireSuperadmin, async (req, res) => {
+    try {
+      const { id } = req.params;
+      const updates = req.body;
+      const updated = await storage.updateCompany(parseInt(id), updates);
+      res.json(updated);
+    } catch (error) {
+      console.error("Error updating company:", error);
+      res.status(500).json({ message: "Failed to update company" });
+    }
+  });
+
+  // Delete a company
+  app.delete('/api/admin/companies/:id', requireSuperadmin, async (req, res) => {
+    try {
+      const { id } = req.params;
+      await storage.deleteCompany(parseInt(id));
+      res.json({ message: "Company deleted" });
+    } catch (error) {
+      console.error("Error deleting company:", error);
+      res.status(500).json({ message: "Failed to delete company" });
+    }
+  });
+
+  // ============================================
+  // SOCIAL ACCOUNTS MANAGEMENT (superadmin only)
+  // ============================================
+
+  // Get all social accounts
+  app.get('/api/admin/social-accounts', requireSuperadmin, async (req, res) => {
+    try {
+      const accounts = await storage.getAllSocialAccounts();
+      res.json(accounts);
+    } catch (error) {
+      console.error("Error fetching social accounts:", error);
+      res.status(500).json({ message: "Failed to fetch social accounts" });
+    }
+  });
+
+  // Create a new social account
+  app.post('/api/admin/social-accounts', requireSuperadmin, async (req, res) => {
+    try {
+      const { userId, platform, accountId, accountName, accountEmail, channelId, profileImageUrl } = req.body;
+      if (!userId || !platform) {
+        return res.status(400).json({ message: "User ID and platform are required" });
+      }
+      const newAccount = await storage.createSocialAccount({
+        userId,
+        platform,
+        accountId,
+        accountName,
+        accountEmail,
+        channelId,
+        profileImageUrl,
+        isActive: true,
+      });
+      res.status(201).json(newAccount);
+    } catch (error) {
+      console.error("Error creating social account:", error);
+      res.status(500).json({ message: "Failed to create social account" });
+    }
+  });
+
+  // Update a social account
+  app.patch('/api/admin/social-accounts/:id', requireSuperadmin, async (req, res) => {
+    try {
+      const { id } = req.params;
+      const updates = req.body;
+      const updated = await storage.updateSocialAccount(parseInt(id), updates);
+      res.json(updated);
+    } catch (error) {
+      console.error("Error updating social account:", error);
+      res.status(500).json({ message: "Failed to update social account" });
+    }
+  });
+
+  // Delete a social account
+  app.delete('/api/admin/social-accounts/:id', requireSuperadmin, async (req, res) => {
+    try {
+      const { id } = req.params;
+      await storage.deleteSocialAccount(parseInt(id));
+      res.json({ message: "Social account deleted" });
+    } catch (error) {
+      console.error("Error deleting social account:", error);
+      res.status(500).json({ message: "Failed to delete social account" });
+    }
+  });
+
+  // Get user's social accounts
+  app.get('/api/admin/users/:userId/social-accounts', requireSuperadmin, async (req, res) => {
+    try {
+      const { userId } = req.params;
+      const accounts = await storage.getUserSocialAccounts(userId);
+      res.json(accounts);
+    } catch (error) {
+      console.error("Error fetching user social accounts:", error);
+      res.status(500).json({ message: "Failed to fetch user social accounts" });
+    }
+  });
+
   // Get current user's channels (for publish dropdown - admins only)
   app.get('/api/my-channels', isAuthenticated, async (req: any, res) => {
     const userId = getUserId(req);
@@ -1317,24 +1963,6 @@ Respond with JSON only:
   // WORKBOOK ROUTES
   // ===================
   
-  // Middleware to check for pickone role access
-  const requirePickoneRole = async (req: any, res: any, next: any) => {
-    const userId = getUserId(req);
-    if (!userId) {
-      return res.status(401).json({ message: "Unauthorized" });
-    }
-    try {
-      const user = await getUserFromDb(userId);
-      if (!user || user.role !== "pickone") {
-        return res.status(403).json({ message: "Access denied. Workbook is only available for Pick One users." });
-      }
-      next();
-    } catch (error) {
-      console.error("Error checking pickone role:", error);
-      res.status(500).json({ message: "Failed to verify access" });
-    }
-  };
-
   // Get workbook progress for current user
   app.get('/api/workbook/progress', requirePickoneRole, async (req: any, res) => {
     try {
@@ -1924,7 +2552,7 @@ Analyze this video's relevance to the user's question.`
     }
   });
   
-  // Generate SWOT analysis for a client
+  // Generate SWOT analysis for a client using DeepSeek R1
   app.post('/api/leads/clients/:id/swot', isAuthenticated, async (req: any, res) => {
     const userId = getUserId(req);
     if (!userId) return res.status(401).json({ message: "Unauthorized" });
@@ -1934,54 +2562,134 @@ Analyze this video's relevance to the user's question.`
       if (!client || client.userId !== userId) {
         return res.status(404).json({ message: "Client business not found" });
       }
-      
+
+      // Get existing leads data for context
+      const searches = await storage.getLeadSearchesByClient(clientId);
+      const leadsData = searches.flatMap(s => (s.results as any[]) || []).slice(0, 20);
+
       // Create pending analysis
       const analysis = await storage.createLeadsSwotAnalysis({
         clientBusinessId: clientId,
         userId,
         status: "generating",
+        leadsAnalyzed: leadsData.length,
       });
-      
-      // Generate with AI (simplified for now)
+
+      // Generate with DeepSeek R1 via OpenRouter for verified analysis
       try {
-        const completion = await openaiClient.chat.completions.create({
-          model: "gpt-4o-mini",
-          messages: [
-            {
-              role: "system",
-              content: "You are a business analyst helping generate SWOT analyses for local businesses based on their market position and competitors."
-            },
-            {
-              role: "user",
-              content: `Generate a SWOT analysis for ${client.name}, a ${client.keyword} business located at ${client.address}. Business type: ${client.businessType}. Return JSON with: strengths, weaknesses, opportunities, threats arrays (each item has text, source, confidence fields), and a summary.`
-            }
-          ],
-          response_format: { type: "json_object" },
-        });
-        
-        const result = JSON.parse(completion.choices[0].message.content || "{}");
+        console.log(`[SWOT] Generating verified analysis for ${client.name} using DeepSeek R1`);
+
+        const result = await generateVerifiedSwotAnalysis(
+          client.name,
+          client.businessType || "local business",
+          client.address,
+          client.city || undefined,
+          client.state || undefined,
+          client.keyword,
+          leadsData
+        );
+
         const updated = await storage.updateLeadsSwotAnalysis(analysis.id, {
-          strengths: result.strengths || [],
-          weaknesses: result.weaknesses || [],
-          opportunities: result.opportunities || [],
-          threats: result.threats || [],
-          summary: result.summary || "",
+          strengths: result.strengths,
+          weaknesses: result.weaknesses,
+          opportunities: result.opportunities,
+          threats: result.threats,
+          summary: result.summary,
+          sources: result.sources,
+          verificationNotes: result.verificationNotes,
           status: "completed",
-          modelUsed: "gpt-4o-mini",
+          modelUsed: SWOT_MODEL,
         });
-        
+
         res.json(updated);
       } catch (aiError: any) {
-        await storage.updateLeadsSwotAnalysis(analysis.id, {
-          status: "error",
-          errorMessage: aiError.message,
-        });
-        throw aiError;
+        console.error(`[SWOT] DeepSeek R1 failed, falling back to GPT-4o-mini:`, aiError.message);
+
+        // Fallback to GPT-4o-mini if DeepSeek fails
+        try {
+          const completion = await openaiClient.chat.completions.create({
+            model: "gpt-4o-mini",
+            messages: [
+              {
+                role: "system",
+                content: "You are a business analyst. Generate a SWOT analysis with sources and confidence levels."
+              },
+              {
+                role: "user",
+                content: `Generate a SWOT analysis for ${client.name}, a ${client.keyword} business in ${client.city || client.address}. Return JSON with: strengths, weaknesses, opportunities, threats (each item has text, source, sourceUrl, confidence), summary, sources array [{url, title, description}], and verificationNotes.`
+              }
+            ],
+            response_format: { type: "json_object" },
+          });
+
+          const result = JSON.parse(completion.choices[0].message.content || "{}");
+          const updated = await storage.updateLeadsSwotAnalysis(analysis.id, {
+            strengths: result.strengths || [],
+            weaknesses: result.weaknesses || [],
+            opportunities: result.opportunities || [],
+            threats: result.threats || [],
+            summary: result.summary || "",
+            sources: result.sources || [],
+            verificationNotes: result.verificationNotes || "Generated with fallback model due to DeepSeek R1 unavailability.",
+            status: "completed",
+            modelUsed: "gpt-4o-mini (fallback)",
+          });
+
+          res.json(updated);
+        } catch (fallbackError: any) {
+          await storage.updateLeadsSwotAnalysis(analysis.id, {
+            status: "error",
+            errorMessage: fallbackError.message,
+          });
+          throw fallbackError;
+        }
       }
     } catch (error: any) {
       console.error("Error generating SWOT analysis:", error);
       res.status(500).json({ message: error.message || "Failed to generate SWOT analysis" });
     }
+  });
+
+  // Export SWOT analysis as PDF
+  app.get('/api/leads/clients/:id/swot/:swotId/pdf', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+    try {
+      const clientId = parseInt(req.params.id);
+      const swotId = parseInt(req.params.swotId);
+
+      const client = await storage.getClientBusiness(clientId);
+      if (!client || client.userId !== userId) {
+        return res.status(404).json({ message: "Client business not found" });
+      }
+
+      const analyses = await storage.getLeadsSwotAnalysesByClient(clientId);
+      const analysis = analyses.find(a => a.id === swotId);
+
+      if (!analysis) {
+        return res.status(404).json({ message: "SWOT analysis not found" });
+      }
+
+      // Generate HTML report
+      const html = generateSwotReportHtml(analysis as any, client as any);
+
+      // Return HTML that can be printed to PDF via browser
+      res.setHeader('Content-Type', 'text/html');
+      res.setHeader('Content-Disposition', `inline; filename="SWOT-${client.name.replace(/[^a-z0-9]/gi, '-')}.html"`);
+      res.send(html);
+    } catch (error: any) {
+      console.error("Error generating SWOT PDF:", error);
+      res.status(500).json({ message: error.message || "Failed to generate PDF" });
+    }
+  });
+
+  // Get available OpenRouter models for AI tasks
+  app.get('/api/ai/models', isAuthenticated, async (req: any, res) => {
+    res.json({
+      currentModel: SWOT_MODEL,
+      models: OPENROUTER_MODELS,
+    });
   });
 
   // Get lead searches for a client
@@ -2290,30 +2998,226 @@ async function processVideo(videoId: number, publicUrl: string) {
 
 async function generateMetadata(videoId: number, transcript: string) {
     try {
-        const completion = await openaiClient.chat.completions.create({
-            model: "gpt-5.1",
+        // Get the video record to access originalFilename for context
+        const videoRecord = await storage.getVideo(videoId);
+        const originalFilename = videoRecord?.originalFilename || "Untitled Video";
+
+        // Clean up filename for display (remove extension, replace underscores/dashes)
+        const cleanFilename = originalFilename
+            .replace(/\.[^/.]+$/, '') // Remove extension
+            .replace(/[-_]/g, ' ')    // Replace dashes/underscores with spaces
+            .trim();
+
+        // Use OpenRouter with open source model for metadata generation
+        // Default to DeepSeek V3 - better at following structured instructions ($0.14/1M tokens)
+        const metadataModel = process.env.OPENROUTER_METADATA_MODEL || "deepseek/deepseek-chat";
+        console.log(`[Metadata Gen] Using model: ${metadataModel} for video ${videoId}, filename: ${originalFilename}`);
+
+        // Smart transcript sampling: use beginning + end for better context
+        const transcriptLength = transcript.length;
+        let transcriptSample: string;
+        if (transcriptLength <= 5000) {
+            transcriptSample = transcript;
+        } else {
+            const firstPart = transcript.substring(0, 2500);
+            const lastPart = transcript.substring(transcriptLength - 2500);
+            transcriptSample = `${firstPart}\n\n[... middle of transcript omitted for brevity ...]\n\n${lastPart}`;
+        }
+
+        const completion = await openrouter.chat.completions.create({
+            model: metadataModel,
             messages: [
-                { role: "system", content: "You are a YouTube expert. Generate metadata based on the transcript provided. Return JSON." },
-                { role: "user", content: `Transcript: ${transcript.substring(0, 5000)}... \n\nGenerate JSON with: 
-                - title (less than 60 characters)
-                - description (less than 1000 characters)
-                - tags (comma separated string)
-                - thumbnail_prompt (for DALL-E)
-                ` }
+                { role: "system", content: `You are an elite YouTube viral growth strategist. You understand that THUMBNAIL TEXT and TITLE work together as a system:
+- THUMBNAIL TEXT: Stops the scroll (3-5 words, ALL CAPS, creates tension)
+- TITLE: Expands on the thumbnail hook with curiosity (30-50 chars, MUST include {subject})
+
+THE FORMULA - Thumbnail text + Title pairs that work (replace {subject} with actual topic):
+- "{SUBJECT} OR DIE" → "What Nobody Tells You About {subject}..."
+- "I WAS WRONG" → "Why Everything I Said About {subject} Was Wrong"
+- "STOP THIS NOW" → "The {subject} Mistake That's Costing You Thousands"
+- "THE REAL TRUTH" → "The Truth About {subject} (Nobody Talks About This)"
+- "DON'T DO THIS" → "Why {subject} is Killing Your Business"
+- "GAME CHANGER" → "The One {subject} Thing That Changed Everything"
+- "THE {SUBJECT} LIE" → "Why {subject} is a Lie (Do This Instead)"
+- "NOBODY TALKS ABOUT THIS" → "The {subject} Secret Experts Won't Share"
+
+THUMBNAIL TEXT patterns (replace {SUBJECT} with topic in ALL CAPS):
+- Stakes: "{SUBJECT} OR DIE", "STOP {SUBJECT} NOW", "{SUBJECT} IS KILLING YOU"
+- Truth reveal: "THE REAL TRUTH", "THE {SUBJECT} LIE", "NOBODY TALKS ABOUT THIS"
+- Personal: "I WAS WRONG", "I QUIT {SUBJECT}", "MY BIGGEST MISTAKE"
+- Warning: "DON'T DO THIS", "AVOID {SUBJECT}", "WARNING"
+- Transformation: "GAME CHANGER", "EVERYTHING CHANGED", "THE {SUBJECT} SECRET"
+
+TITLE patterns (MUST include the actual subject word, 30-50 characters):
+- "What Nobody Tells You About {subject}..."
+- "The Truth About {subject} That Experts Hide"
+- "Why {subject} is a Lie (Do This Instead)"
+- "{subject} or Die: The Mistake Everyone Makes"
+- "Stop {subject} Before It's Too Late"
+- "I Tried {subject} for 30 Days - Here's What Happened"
+- "The {subject} Mistake 90% of People Make"
+- "Why I Stopped {subject} (And What I Do Now)"
+
+Return ONLY valid JSON, no extra text.` },
+                { role: "user", content: `Original Filename: ${originalFilename}
+
+Transcript (beginning and end sections, ~5000 chars total):
+${transcriptSample}
+
+STEP 1: Identify the core SUBJECT of this video (1-3 words, e.g., "delegation", "hiring", "time management")
+
+STEP 2: Generate 3 PAIRED options where thumbnail text and title work TOGETHER
+
+Generate JSON with:
+
+1. "subject" - The core topic in 1-3 words
+
+2. "options" - Array of 3 paired concepts, each with:
+   - "thumbnail_text": 3-5 word ALL CAPS hook using patterns like:
+     * Stakes: "{SUBJECT} OR DIE", "STOP {SUBJECT} NOW"
+     * Truth: "THE REAL TRUTH", "THE {SUBJECT} LIE", "NOBODY TALKS ABOUT THIS"
+     * Personal: "I WAS WRONG", "MY BIGGEST MISTAKE"
+     * Warning: "DON'T DO THIS", "AVOID {SUBJECT}"
+
+   - "title": 30-50 char title that MUST include {subject}, using patterns like:
+     * "What Nobody Tells You About {subject}..."
+     * "The Truth About {subject} That Experts Hide"
+     * "Why {subject} is a Lie (Do This Instead)"
+     * "{subject} or Die: The Mistake Everyone Makes"
+     * "The {subject} Mistake 90% of People Make"
+
+   - "scene": Brief scene description for the thumbnail image (the person's expression, pose, props)
+     * Examples: "shocked expression looking at phone", "frustrated face pointing at whiteboard", "confident smile with arms crossed"
+     * Keep it short - just describe the human element and emotion
+     * NO need to mention lighting/style - that's handled by the template
+
+   Each option should use a DIFFERENT psychological angle:
+   - Option 1: Stakes/urgency angle
+   - Option 2: Truth/revelation angle
+   - Option 3: Contrarian/personal mistake angle
+
+3. "description" - 500-800 chars of CONTENT ONLY. Hook viewers in first 2 sentences with a bold claim or question. Include key takeaways. End with 5 relevant hashtags. Do NOT include contact info - that will be added separately.
+
+4. "tags" - Array of 10-15 SEO keywords
+
+CONTEXT: Filename "${cleanFilename}" hints at the topic.
+
+Return ONLY the JSON object.` }
             ],
-            response_format: { type: "json_object" }
+            max_tokens: 3000
         });
 
-        const content = completion.choices[0].message.content;
-        if (content) {
+        const rawContent = completion.choices[0].message.content;
+        if (rawContent) {
+            // Extract JSON from response (some models include reasoning text)
+            const jsonMatch = rawContent.match(/\{[\s\S]*\}/);
+            const content = jsonMatch ? jsonMatch[0] : rawContent;
             const metadata = JSON.parse(content);
+
+            // Hyper-realistic thumbnail template - scene gets injected into [subject]
+            const THUMBNAIL_TEMPLATE = `Hyper-realistic, close-up, dramatic lighting, 8k, vibrant colors, expressive facial expression, [subject], business casual clothing (no ties or formal suits), 16:9 aspect ratio, high contrast, thumbnail style.
+
+SCENE OPTIONS: shocked expression looking at camera, frustrated face pointing at whiteboard, confident smile with arms crossed, concerned look holding document, excited expression with hands up, thoughtful pose looking away.
+
+SPEAKER IMAGE: If a speaker image is uploaded, remove the background and incorporate the speaker as a photorealistic avatar into the scene. Position the speaker on the right side of the frame with dramatic lighting matching the overall thumbnail style.`;
+
+            // Handle new paired options format or legacy format
+            let titleOptions: string[];
+            let thumbnailOptions: Array<{text: string, prompt: string, title?: string}>;
+
+            if (metadata.options && Array.isArray(metadata.options)) {
+                // New paired format: each option has thumbnail_text, title, and scene
+                titleOptions = metadata.options.map((opt: any) => opt.title);
+                thumbnailOptions = metadata.options.map((opt: any) => {
+                    // Combine scene description with the hyper-realistic template
+                    const scene = opt.scene || opt.prompt || "confident person";
+                    const fullPrompt = THUMBNAIL_TEMPLATE.replace("[subject]", scene);
+                    return {
+                        text: opt.thumbnail_text,
+                        prompt: fullPrompt,
+                        title: opt.title // Include matching title for UI
+                    };
+                });
+            } else {
+                // Legacy format fallback
+                titleOptions = metadata.title_options ||
+                    (metadata.suggested_title ? [metadata.suggested_title] : [cleanFilename]);
+                thumbnailOptions = metadata.thumbnail_options ||
+                    (metadata.thumbnail_prompt ? [{
+                        text: metadata.thumbnail_text || "",
+                        prompt: THUMBNAIL_TEMPLATE.replace("[subject]", metadata.thumbnail_prompt)
+                    }] : []);
+            }
+
+            // Use first option as default
+            const defaultTitle = titleOptions[0] || cleanFilename;
+            const defaultThumbnail = thumbnailOptions[0];
+            const fullThumbnailPrompt = defaultThumbnail
+                ? `${defaultThumbnail.prompt}. TEXT OVERLAY: "${defaultThumbnail.text}"`
+                : metadata.thumbnail_prompt || "";
+
+            // Log the subject for debugging
+            console.log(`[Metadata Gen] Subject identified: "${metadata.subject}"`);
+
+            // Fetch company info for the user to append to description
+            let contactSection = "";
+            try {
+                const video = await storage.getVideo(videoId);
+                if (video?.userId) {
+                    // Find company where user is owner or member
+                    const companyResult = await db.select().from(companies)
+                        .where(eq(companies.ownerId, video.userId))
+                        .limit(1);
+
+                    const company = companyResult[0];
+                    if (company) {
+                        const contactParts: string[] = [];
+                        if (company.name) contactParts.push(`\n\n📍 ${company.name}`);
+                        if (company.website) contactParts.push(`🌐 ${company.website}`);
+                        if (company.email) contactParts.push(`📧 ${company.email}`);
+                        if (company.phone) contactParts.push(`📞 ${company.phone}`);
+                        if (company.address && company.city && company.state) {
+                            contactParts.push(`📍 ${company.address}, ${company.city}, ${company.state}`);
+                        }
+                        if (contactParts.length > 0) {
+                            contactSection = contactParts.join("\n");
+                        }
+                    }
+
+                    // Also try to get social accounts
+                    const socialAccounts = await db.select().from(userSocialAccounts)
+                        .where(eq(userSocialAccounts.userId, video.userId));
+
+                    if (socialAccounts.length > 0) {
+                        const socialLinks = socialAccounts
+                            .filter(s => s.accountName)
+                            .map(s => `${s.platform}: @${s.accountName}`)
+                            .join(" | ");
+                        if (socialLinks) {
+                            contactSection += `\n\n🔗 Follow us: ${socialLinks}`;
+                        }
+                    }
+                }
+            } catch (companyErr) {
+                console.log(`[Metadata Gen] Could not fetch company info: ${companyErr}`);
+            }
+
+            // Build full description with contact info and disclaimer
+            const disclaimer = "\n\n⚠️ Disclaimer: The information in this video is for educational purposes only and does not constitute professional advice. Results may vary.";
+            const fullDescription = metadata.description + contactSection + disclaimer;
+
             await storage.updateVideo(videoId, {
-                title: metadata.title,
-                description: metadata.description,
+                title: defaultTitle,
+                description: fullDescription,
                 tags: Array.isArray(metadata.tags) ? metadata.tags.join(', ') : metadata.tags,
-                thumbnailPrompt: metadata.thumbnail_prompt,
+                thumbnailPrompt: fullThumbnailPrompt,
+                titleOptions: titleOptions,
+                thumbnailOptions: thumbnailOptions,
                 status: "ready_to_edit"
             });
+            console.log(`[Metadata Gen] Successfully generated metadata for video ${videoId}`);
+            console.log(`[Metadata Gen] Title options:`, titleOptions);
+            console.log(`[Metadata Gen] Thumbnail options:`, thumbnailOptions.map((t: any) => t.text));
         }
     } catch (error) {
         console.error("Metadata generation error:", error);
@@ -2379,21 +3283,206 @@ function adjustCaptions(srt: string, trimStartMs: number): string {
   return adjustedLines.join('\n');
 }
 
+// Extract a portion of transcript and rebase timestamps to start at 0
+function extractAndRebaseTranscript(srt: string, clipStartMs: number, clipEndMs: number): string {
+  const lines = srt.split('\n');
+  const resultEntries: string[] = [];
+  let entryNumber = 1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+
+    // Look for timestamp lines
+    const timestampMatch = line.match(/(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})/);
+    if (timestampMatch) {
+      const startMs = parseInt(timestampMatch[1]) * 3600000 + parseInt(timestampMatch[2]) * 60000 +
+                      parseInt(timestampMatch[3]) * 1000 + parseInt(timestampMatch[4]);
+      const endMs = parseInt(timestampMatch[5]) * 3600000 + parseInt(timestampMatch[6]) * 60000 +
+                    parseInt(timestampMatch[7]) * 1000 + parseInt(timestampMatch[8]);
+
+      // Skip entries completely outside the clip range
+      if (endMs < clipStartMs || startMs > clipEndMs) {
+        i += 1; // Skip text line
+        continue;
+      }
+
+      // Clamp and rebase timestamps
+      const newStartMs = Math.max(0, startMs - clipStartMs);
+      const newEndMs = Math.min(clipEndMs - clipStartMs, endMs - clipStartMs);
+
+      const formatTime = (ms: number) => {
+        const h = Math.floor(ms / 3600000);
+        const m = Math.floor((ms % 3600000) / 60000);
+        const s = Math.floor((ms % 60000) / 1000);
+        const msec = ms % 1000;
+        return `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')},${msec.toString().padStart(3, '0')}`;
+      };
+
+      // Get the text line(s) for this entry
+      const textLines: string[] = [];
+      i++;
+      while (i < lines.length && lines[i].trim() !== '' && !lines[i].match(/^\d+$/)) {
+        textLines.push(lines[i]);
+        i++;
+      }
+      i--; // Back up one since the for loop will increment
+
+      if (textLines.length > 0) {
+        resultEntries.push(`${entryNumber}`);
+        resultEntries.push(`${formatTime(newStartMs)} --> ${formatTime(newEndMs)}`);
+        resultEntries.push(...textLines);
+        resultEntries.push('');
+        entryNumber++;
+      }
+    }
+  }
+
+  return resultEntries.join('\n');
+}
+
 // Helper to trim video using ffmpeg
 async function trimVideo(inputPath: string, outputPath: string, startMs: number, endMs?: number): Promise<void> {
   const startTime = msToFfmpegTime(startMs);
   let cmd = `ffmpeg -y -ss ${startTime} -i "${inputPath}"`;
-  
+
   if (endMs !== undefined && endMs !== null) {
     const durationMs = endMs - startMs;
     const duration = msToFfmpegTime(durationMs);
     cmd += ` -t ${duration}`;
   }
-  
+
   cmd += ` -c copy "${outputPath}"`;
-  
+
   console.log(`[ffmpeg] Trimming video: ${cmd}`);
   await execAsync(cmd);
+}
+
+// Parse time string (HH:MM:SS or MM:SS) to milliseconds
+function parseTimeToMs(timeStr: string): number | null {
+  if (!timeStr) return null;
+  // Handle malformed timestamps like "00::23"
+  const cleaned = timeStr.replace(/::/g, ':00:');
+  const parts = cleaned.split(':').map(p => parseFloat(p) || 0);
+  if (parts.length === 3) {
+    return Math.round((parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000);
+  } else if (parts.length === 2) {
+    return Math.round((parts[0] * 60 + parts[1]) * 1000);
+  }
+  return null;
+}
+
+// Process video: trim start/end AND cut out middle segments
+async function processVideoWithCuts(
+  inputPath: string,
+  outputPath: string,
+  trimStartMs: number,
+  trimEndMs: number | null | undefined,
+  cutSegments: Array<{ startTime: string; endTime: string }> // Segments to remove
+): Promise<void> {
+  // If no cuts, just do simple trim
+  if (!cutSegments || cutSegments.length === 0) {
+    return trimVideo(inputPath, outputPath, trimStartMs, trimEndMs ?? undefined);
+  }
+
+  console.log(`[ffmpeg] Processing video with ${cutSegments.length} cuts to remove`);
+
+  // Parse and sort cut segments by start time
+  const parsedCuts = cutSegments
+    .map(seg => ({
+      startMs: parseTimeToMs(seg.startTime),
+      endMs: parseTimeToMs(seg.endTime)
+    }))
+    .filter(seg => seg.startMs !== null && seg.endMs !== null)
+    .sort((a, b) => a.startMs! - b.startMs!) as Array<{ startMs: number; endMs: number }>;
+
+  if (parsedCuts.length === 0) {
+    return trimVideo(inputPath, outputPath, trimStartMs, trimEndMs ?? undefined);
+  }
+
+  // Build ffmpeg select filter to KEEP everything EXCEPT the cut segments
+  // Format: select='not(between(t,start1,end1)+between(t,start2,end2)+...)'
+  const betweenFilters = parsedCuts.map(cut => {
+    const startSec = cut.startMs / 1000;
+    const endSec = cut.endMs / 1000;
+    return `between(t,${startSec},${endSec})`;
+  }).join('+');
+
+  const selectFilter = `not(${betweenFilters})`;
+
+  // Start time for input seeking
+  const startTime = msToFfmpegTime(trimStartMs);
+
+  let cmd = `ffmpeg -y -ss ${startTime} -i "${inputPath}"`;
+
+  // Add duration limit if end time specified
+  if (trimEndMs !== null && trimEndMs !== undefined) {
+    const durationMs = trimEndMs - trimStartMs;
+    const duration = msToFfmpegTime(durationMs);
+    cmd += ` -t ${duration}`;
+  }
+
+  // Use complex filter to select/deselect segments
+  // select for video, aselect for audio, setpts/asetpts to fix timestamps
+  cmd += ` -vf "select='${selectFilter}',setpts=N/FRAME_RATE/TB"`;
+  cmd += ` -af "aselect='${selectFilter}',asetpts=N/SR/TB"`;
+
+  // Re-encode since we're using filters
+  cmd += ` -c:v libx264 -preset fast -crf 23 -c:a aac -b:a 192k`;
+  cmd += ` "${outputPath}"`;
+
+  console.log(`[ffmpeg] Command: ${cmd}`);
+  await execAsync(cmd, { maxBuffer: 50 * 1024 * 1024 });
+}
+
+// Helper to enhance video quality using ffmpeg
+async function enhanceVideo(
+  inputPath: string,
+  outputPath: string,
+  preset: keyof typeof VIDEO_ENHANCEMENT_PRESETS = 'standard'
+): Promise<void> {
+  const config = VIDEO_ENHANCEMENT_PRESETS[preset];
+
+  // Build ffmpeg command with video filters
+  let cmd = `ffmpeg -y -i "${inputPath}" -vf "${config.filters}"`;
+
+  // Add audio filters if specified
+  if (config.audioFilters) {
+    cmd += ` -af "${config.audioFilters}"`;
+  }
+
+  // Use libx264 for re-encoding with good quality
+  cmd += ` -c:v libx264 -preset medium -crf 18 -c:a aac -b:a 192k "${outputPath}"`;
+
+  console.log(`[ffmpeg] Enhancing video with ${preset} preset: ${cmd}`);
+  await execAsync(cmd, { maxBuffer: 50 * 1024 * 1024 }); // 50MB buffer for large outputs
+}
+
+// Get video quality metrics using ffprobe
+async function getVideoQualityMetrics(filePath: string): Promise<{
+  width: number;
+  height: number;
+  bitrate: number;
+  fps: number;
+  codec: string;
+}> {
+  try {
+    const cmd = `ffprobe -v quiet -print_format json -show_streams -show_format "${filePath}"`;
+    const { stdout } = await execAsync(cmd);
+    const data = JSON.parse(stdout);
+    const videoStream = data.streams?.find((s: any) => s.codec_type === 'video');
+    const format = data.format;
+
+    return {
+      width: videoStream?.width || 0,
+      height: videoStream?.height || 0,
+      bitrate: parseInt(format?.bit_rate || '0') / 1000, // kbps
+      fps: eval(videoStream?.r_frame_rate || '0'), // Convert "30/1" to 30
+      codec: videoStream?.codec_name || 'unknown'
+    };
+  } catch (error) {
+    console.error('Error getting video metrics:', error);
+    return { width: 0, height: 0, bitrate: 0, fps: 0, codec: 'unknown' };
+  }
 }
 
 async function publishToYouTube(videoId: number, video: any, channelId?: string) {
@@ -2408,22 +3497,52 @@ async function publishToYouTube(videoId: number, video: any, channelId?: string)
           trimEndMs: video.trimEndMs
         });
 
-        // Determine the video file to upload (original or trimmed)
+        // Determine the video file to upload (original or processed)
         let videoFileToUpload = video.storagePath;
-        let trimmedFilePath: string | null = null;
-        
-        // If trim times are set, create a trimmed version
-        if (video.trimStartMs !== null && video.trimStartMs !== undefined && video.trimStartMs > 0) {
-          const ext = path.extname(video.storagePath);
-          trimmedFilePath = path.join('uploads', `trimmed_${videoId}_${Date.now()}${ext}`);
-          
+        let processedFilePath: string | null = null;
+
+        // Get confidentiality segments marked for cutting
+        let cutSegments: Array<{ startTime: string; endTime: string }> = [];
+        try {
+          const confCheck = await storage.getLatestConfidentialityCheck(videoId);
+          if (confCheck?.segments && Array.isArray(confCheck.segments)) {
+            cutSegments = (confCheck.segments as any[])
+              .filter(seg => seg.resolutionStatus === "resolved")
+              .map(seg => ({ startTime: seg.startTime, endTime: seg.endTime }));
+            console.log(`[YouTube Publish] Found ${cutSegments.length} confidentiality segments to cut`);
+          }
+        } catch (confErr) {
+          console.warn("[YouTube Publish] Could not fetch confidentiality segments:", confErr);
+        }
+
+        // Process video if trim times are set OR if there are cuts to make
+        const needsTrimming = video.trimStartMs !== null && video.trimStartMs !== undefined && video.trimStartMs > 0;
+        const needsCuts = cutSegments.length > 0;
+
+        if (needsTrimming || needsCuts) {
+          // Get extension from storage path, or from original filename, or default to .mp4
+          let ext = path.extname(video.storagePath);
+          if (!ext && video.originalFilename) {
+            ext = path.extname(video.originalFilename);
+          }
+          if (!ext) {
+            ext = '.mp4'; // Default to mp4
+          }
+          processedFilePath = path.join('uploads', `processed_${videoId}_${Date.now()}${ext}`);
+
           try {
-            await trimVideo(video.storagePath, trimmedFilePath, video.trimStartMs, video.trimEndMs);
-            videoFileToUpload = trimmedFilePath;
-            console.log(`[YouTube Publish] Using trimmed video: ${trimmedFilePath}`);
-          } catch (trimErr) {
-            console.error("[YouTube Publish] Trim failed, using original:", trimErr);
-            // Fall back to original if trimming fails
+            await processVideoWithCuts(
+              video.storagePath,
+              processedFilePath,
+              video.trimStartMs || 0,
+              video.trimEndMs,
+              cutSegments
+            );
+            videoFileToUpload = processedFilePath;
+            console.log(`[YouTube Publish] Using processed video: ${processedFilePath}`);
+          } catch (processErr) {
+            console.error("[YouTube Publish] Video processing failed, using original:", processErr);
+            // Fall back to original if processing fails
           }
         }
 
@@ -2494,13 +3613,13 @@ async function publishToYouTube(videoId: number, video: any, channelId?: string)
             });
             console.log(`[YouTube Publish] Success: ${result.url}`);
             
-            // Clean up trimmed file if it was created
-            if (trimmedFilePath && fs.existsSync(trimmedFilePath)) {
+            // Clean up processed file if it was created
+            if (processedFilePath && fs.existsSync(processedFilePath)) {
               try {
-                fs.unlinkSync(trimmedFilePath);
-                console.log(`[YouTube Publish] Cleaned up trimmed file: ${trimmedFilePath}`);
+                fs.unlinkSync(processedFilePath);
+                console.log(`[YouTube Publish] Cleaned up processed file: ${processedFilePath}`);
               } catch (cleanupErr) {
-                console.warn("[YouTube Publish] Failed to cleanup trimmed file:", cleanupErr);
+                console.warn("[YouTube Publish] Failed to cleanup processed file:", cleanupErr);
               }
             }
         } else {

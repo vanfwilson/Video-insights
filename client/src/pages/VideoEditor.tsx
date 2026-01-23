@@ -1,24 +1,27 @@
 import { useEffect, useState } from "react";
 import { useRoute, useLocation } from "wouter";
-import { 
-  useVideo, 
-  useVideoStatus, 
-  useUpdateVideo, 
-  useGenerateMetadata, 
+import {
+  useVideo,
+  useVideoStatus,
+  useUpdateVideo,
+  useGenerateMetadata,
   useGenerateThumbnail,
   usePublishVideo,
   usePublishInfo,
   useAnalyzeContentStart,
   useAnalyzeContentEnd,
-  useSaveTrimTimes
+  useSaveTrimTimes,
+  useSuggestClips,
+  useCreateClip,
+  type ClipSuggestion
 } from "@/hooks/use-videos";
 import { useAuth } from "@/hooks/use-auth";
 import { StatusBadge } from "@/components/StatusBadge";
 import { useToast } from "@/hooks/use-toast";
-import { 
-  Loader2, Wand2, Youtube, Save, ArrowLeft, Image as ImageIcon, 
+import {
+  Loader2, Wand2, Youtube, Save, ArrowLeft, Image as ImageIcon,
   Lock, Globe, EyeOff, CheckCircle2, RefreshCw, Scissors, Sparkles, Clock,
-  Shield, AlertTriangle
+  Shield, AlertTriangle, Film, Play, ExternalLink
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
@@ -27,6 +30,166 @@ import { Button } from "@/components/ui/button";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
 import type { ConfidentialityCheck } from "@shared/schema";
+
+// Editable segment card for confidentiality checks
+function SegmentCard({
+  segment: seg,
+  idx,
+  isResolved,
+  isIgnored,
+  isPending,
+  onUpdate,
+  isUpdating
+}: {
+  segment: any;
+  idx: number;
+  isResolved: boolean;
+  isIgnored: boolean;
+  isPending: boolean;
+  onUpdate: (segmentId: string, data: { resolutionStatus?: string; resolutionNote?: string; startTime?: string; endTime?: string }) => void;
+  isUpdating: boolean;
+}) {
+  const [editStartTime, setEditStartTime] = useState(seg.startTime || "");
+  const [editEndTime, setEditEndTime] = useState(seg.endTime || "");
+
+  // Sync local state when segment data updates from server
+  useEffect(() => {
+    setEditStartTime(seg.startTime || "");
+    setEditEndTime(seg.endTime || "");
+  }, [seg.startTime, seg.endTime]);
+
+  // Track if times have changed from the saved values
+  const hasTimeChanges = editStartTime !== (seg.startTime || "") || editEndTime !== (seg.endTime || "");
+
+  return (
+    <div
+      className={cn(
+        "p-3 rounded-lg border text-sm",
+        isResolved ? "bg-green-50 border-green-200" :
+        isIgnored ? "bg-slate-50 border-slate-200" :
+        seg.severity === "high" ? "bg-red-50 border-red-200" :
+        seg.severity === "medium" ? "bg-amber-50 border-amber-200" :
+        "bg-blue-50 border-blue-200"
+      )}
+    >
+      {/* Row 1: Risk level, category, confidence */}
+      <div className="flex items-center gap-2 flex-wrap">
+        <Badge
+          variant={seg.severity === "high" ? "destructive" : "secondary"}
+          className={cn(
+            "text-xs capitalize",
+            seg.severity === "medium" && "bg-amber-100 text-amber-800"
+          )}
+        >
+          {seg.severity}
+        </Badge>
+        <Badge variant="outline" className="text-xs capitalize">
+          {seg.category?.replace("_", " ")}
+        </Badge>
+        <span className="text-xs text-slate-400">
+          {Math.round((seg.confidence || 0) * 100)}% confidence
+        </span>
+      </div>
+
+      {/* Row 2: Editable start/end times + Update button */}
+      <div className="flex items-center gap-2 mt-2 flex-wrap">
+        <div className="flex items-center gap-2">
+          <input
+            type="text"
+            value={editStartTime}
+            onChange={(e) => setEditStartTime(e.target.value)}
+            placeholder="00:00:00"
+            className="w-24 px-2 py-1 text-xs font-mono border border-slate-200 rounded focus:border-primary focus:ring-1 focus:ring-primary/20 outline-none bg-white"
+          />
+          <span className="text-slate-400">→</span>
+          <input
+            type="text"
+            value={editEndTime}
+            onChange={(e) => setEditEndTime(e.target.value)}
+            placeholder="00:00:00"
+            className="w-24 px-2 py-1 text-xs font-mono border border-slate-200 rounded focus:border-primary focus:ring-1 focus:ring-primary/20 outline-none bg-white"
+          />
+        </div>
+        {hasTimeChanges && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 text-xs bg-blue-50 border-blue-200 text-blue-700 hover:bg-blue-100"
+            onClick={() => onUpdate(seg.id, {
+              startTime: editStartTime,
+              endTime: editEndTime
+            })}
+            disabled={isUpdating}
+          >
+            {isUpdating ? <Loader2 className="w-3 h-3 animate-spin" /> : "Save Times"}
+          </Button>
+        )}
+        {hasTimeChanges && (
+          <span className="text-xs text-blue-600">← Click to save adjusted times</span>
+        )}
+      </div>
+
+      {/* Row 3: Reason/description */}
+      <p className="text-slate-700 mt-2">{seg.reason}</p>
+
+      {/* Row 4: Action buttons - always visible, user can change their mind */}
+      <div className="flex items-center gap-2 mt-3 pt-3 border-t border-slate-200">
+        <Button
+          size="sm"
+          variant={isResolved ? "default" : "destructive"}
+          className={cn(isResolved && "bg-green-600 hover:bg-green-700")}
+          onClick={() => onUpdate(seg.id, {
+            resolutionStatus: "resolved",
+            resolutionNote: `Cut segment ${editStartTime}-${editEndTime}`,
+            startTime: editStartTime,
+            endTime: editEndTime
+          })}
+          disabled={isUpdating || isResolved}
+          data-testid={`button-cut-segment-${idx}`}
+        >
+          {isResolved ? (
+            <>
+              <CheckCircle2 className="w-3 h-3 mr-1" />
+              Will Cut
+            </>
+          ) : (
+            <>
+              <Scissors className="w-3 h-3 mr-1" />
+              Cut This
+            </>
+          )}
+        </Button>
+        <Button
+          size="sm"
+          variant={isIgnored ? "default" : "outline"}
+          className={cn(isIgnored && "bg-slate-600 hover:bg-slate-700 text-white")}
+          onClick={() => onUpdate(seg.id, {
+            resolutionStatus: "ignored",
+            resolutionNote: "Reviewed and marked safe to publish"
+          })}
+          disabled={isUpdating || isIgnored}
+          data-testid={`button-ignore-segment-${idx}`}
+        >
+          {isIgnored ? "✓ Ignored" : "Ignore"}
+        </Button>
+        {(isResolved || isIgnored) && (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 text-xs text-slate-500"
+            onClick={() => onUpdate(seg.id, {
+              resolutionStatus: "pending",
+              resolutionNote: ""
+            })}
+            disabled={isUpdating}
+          >
+            Reset
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export default function VideoEditor() {
   const [, params] = useRoute("/videos/:id");
@@ -41,14 +204,16 @@ export default function VideoEditor() {
   const userRole = user?.role;
   const isSearchOnly = userRole === "search";
   
-  // Poll status if active
-  const isActive = ["uploading", "transcribing", "generating_metadata", "publishing"].includes(video?.status || "");
+  // Poll status if active or if data is still loading (no transcript/title yet)
+  const isProcessing = ["uploading", "transcribing", "generating_metadata", "publishing"].includes(video?.status || "");
+  const needsDataRefresh = video && !video.transcript && video.status !== "failed";
+  const isActive = isProcessing || needsDataRefresh;
   useVideoStatus(id, isActive);
 
-  // Auto-refetch when status changes from polling in background
+  // Auto-refetch when processing or waiting for data
   useEffect(() => {
     if (isActive) {
-      const interval = setInterval(() => refetch(), 5000);
+      const interval = setInterval(() => refetch(), 3000); // Poll every 3s
       return () => clearInterval(interval);
     }
   }, [isActive, refetch]);
@@ -60,6 +225,8 @@ export default function VideoEditor() {
   const publishMutation = usePublishVideo();
   const analyzeContentMutation = useAnalyzeContentStart();
   const analyzeContentEndMutation = useAnalyzeContentEnd();
+  const suggestClipsMutation = useSuggestClips();
+  const createClipMutation = useCreateClip();
   const saveTrimMutation = useSaveTrimTimes();
   const queryClient = useQueryClient();
   
@@ -89,7 +256,44 @@ export default function VideoEditor() {
       toast({ variant: "destructive", title: "Check failed", description: err.message || "Could not complete analysis." });
     }
   });
-  
+
+  // Update segment (times and/or resolution status)
+  const updateSegmentMutation = useMutation({
+    mutationFn: async ({ segmentId, resolutionStatus, resolutionNote, startTime, endTime }: {
+      segmentId: string;
+      resolutionStatus?: string;
+      resolutionNote?: string;
+      startTime?: string;
+      endTime?: string;
+    }) => {
+      const res = await apiRequest("PATCH", `/api/videos/${id}/confidentiality-check/segments/${segmentId}`, {
+        resolutionStatus,
+        resolutionNote,
+        startTime,
+        endTime
+      });
+      return res.json();
+    },
+    onSuccess: (_, vars) => {
+      queryClient.invalidateQueries({ queryKey: ['/api/videos', id, 'confidentiality-check'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/videos', id] });
+      refetch();
+      // Different toast messages based on what was updated
+      if (vars.resolutionStatus === "resolved") {
+        toast({ title: "Segment marked for cut", description: "The segment will be cut from the video before publishing." });
+      } else if (vars.resolutionStatus === "ignored") {
+        toast({ title: "Segment ignored", description: "The segment has been marked safe to publish." });
+      } else if (vars.resolutionStatus === "pending") {
+        toast({ title: "Segment reset", description: "The segment is back to pending review." });
+      } else if (vars.startTime || vars.endTime) {
+        toast({ title: "Times saved", description: `Updated to ${vars.startTime || ''} → ${vars.endTime || ''}` });
+      }
+    },
+    onError: (err: any) => {
+      toast({ variant: "destructive", title: "Update failed", description: err.message || "Could not update segment." });
+    }
+  });
+
   // Check if user is admin/superadmin
   const isAdmin = user?.role === 'admin' || user?.role === 'superadmin';
   
@@ -225,8 +429,8 @@ export default function VideoEditor() {
               <ArrowLeft className="w-5 h-5" />
             </button>
             <div className="h-6 w-px bg-slate-200" />
-            <h1 className="font-bold text-lg text-slate-900 truncate max-w-xs sm:max-w-md">
-              {formData.title || "Untitled Video"}
+            <h1 className="font-bold text-lg text-slate-900 truncate max-w-xs sm:max-w-md" title={video.originalFilename || undefined}>
+              {video.originalFilename || "Untitled Video"}
             </h1>
             <StatusBadge status={video.status} />
           </div>
@@ -240,7 +444,25 @@ export default function VideoEditor() {
               {updateMutation.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
               Save Draft
             </button>
-            
+
+            <button
+              onClick={() => {
+                toast({ title: "Analyzing...", description: "AI is finding clip-worthy segments" });
+                suggestClipsMutation.mutate(id, {
+                  onSuccess: (data) => {
+                    toast({ title: "Clips Found!", description: `Found ${data.clips.length} potential clips` });
+                    refetch();
+                  },
+                  onError: () => toast({ variant: "destructive", title: "Failed", description: "Could not analyze video for clips" })
+                });
+              }}
+              disabled={suggestClipsMutation.isPending || !video.transcript}
+              className="flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium bg-violet-100 text-violet-700 hover:bg-violet-200 transition-colors disabled:opacity-50"
+            >
+              {suggestClipsMutation.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Film className="w-4 h-4" />}
+              Suggest Clips
+            </button>
+
             {video.youtubeUrl ? (
               <div className="flex items-center gap-2">
                 <Button
@@ -341,10 +563,71 @@ export default function VideoEditor() {
       </header>
 
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid grid-cols-1 lg:grid-cols-3 gap-8">
-        
+
         {/* Left Column - Main Edit Area */}
         <div className="lg:col-span-2 space-y-8">
-          
+
+          {/* Video Player Card */}
+          <section className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm">
+            <div className="aspect-video bg-slate-900 rounded-xl overflow-hidden">
+              {video.storagePath ? (
+                <video
+                  className="w-full h-full"
+                  controls
+                  preload="metadata"
+                  poster={video.thumbnailUrl || undefined}
+                >
+                  <source src={`/uploads/${video.storagePath.split('/').pop()}`} type="video/mp4" />
+                  Your browser does not support the video tag.
+                </video>
+              ) : (
+                <div className="w-full h-full flex items-center justify-center text-slate-400">
+                  <div className="text-center">
+                    <Loader2 className="w-8 h-8 animate-spin mx-auto mb-2" />
+                    <p className="text-sm">Loading video...</p>
+                  </div>
+                </div>
+              )}
+            </div>
+            {video.originalFilename && (
+              <p className="text-xs text-slate-500 mt-2 truncate" title={video.originalFilename}>
+                File: {video.originalFilename}
+              </p>
+            )}
+
+            {/* Title with Options - Under Video Player */}
+            <div className="mt-4">
+              <label className="block text-sm font-semibold text-slate-700 mb-2">Title</label>
+              <input
+                value={formData.title}
+                onChange={(e) => setFormData(p => ({ ...p, title: e.target.value }))}
+                className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:border-primary focus:ring-4 focus:ring-primary/10 outline-none transition-all font-medium text-lg"
+                placeholder="Type a custom title..."
+              />
+              {/* AI Title Options - Clickable Cards */}
+              {video?.titleOptions && Array.isArray(video.titleOptions) && video.titleOptions.length > 0 && (
+                <div className="mt-3 space-y-2">
+                  <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider">AI-Generated Options (click to use):</p>
+                  {(video.titleOptions as string[]).map((option, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      onClick={() => setFormData(p => ({ ...p, title: option }))}
+                      className={cn(
+                        "w-full text-left px-4 py-3 rounded-lg border transition-all text-sm font-medium",
+                        formData.title === option
+                          ? "border-primary bg-primary/10 text-primary"
+                          : "border-slate-200 hover:border-primary/50 hover:bg-slate-50 text-slate-700"
+                      )}
+                    >
+                      {option}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+
           {/* Metadata Card */}
           <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
             <div className="flex items-center justify-between mb-6">
@@ -360,15 +643,6 @@ export default function VideoEditor() {
             </div>
 
             <div className="space-y-5">
-              <div>
-                <label className="block text-sm font-semibold text-slate-700 mb-2">Title</label>
-                <input
-                  value={formData.title}
-                  onChange={(e) => setFormData(p => ({ ...p, title: e.target.value }))}
-                  className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:border-primary focus:ring-4 focus:ring-primary/10 outline-none transition-all font-medium text-lg"
-                  placeholder="Enter a catchy title..."
-                />
-              </div>
 
               <div>
                 <label className="block text-sm font-semibold text-slate-700 mb-2">Description</label>
@@ -576,6 +850,89 @@ export default function VideoEditor() {
               />
             </div>
           </section>
+
+          {/* Clip Suggestions */}
+          {video?.clipSuggestions && Array.isArray(video.clipSuggestions) && video.clipSuggestions.length > 0 && (
+            <section className="bg-gradient-to-br from-violet-50 to-purple-50 rounded-2xl border border-violet-200 p-6 shadow-sm">
+              <div className="flex items-center gap-3 mb-4">
+                <Film className="w-5 h-5 text-violet-600" />
+                <h2 className="text-xl font-bold font-display text-slate-900">Suggested Clips</h2>
+                <Badge variant="secondary" className="bg-violet-100 text-violet-700">
+                  {(video.clipSuggestions as ClipSuggestion[]).length} found
+                </Badge>
+              </div>
+              <p className="text-sm text-slate-500 mb-4">
+                These segments could work well as standalone short-form content. Click "Create Clip" to open as a new video.
+              </p>
+              <div className="space-y-3">
+                {(video.clipSuggestions as ClipSuggestion[]).map((clip, idx) => (
+                  <div
+                    key={idx}
+                    className="bg-white rounded-xl border border-violet-100 p-4 hover:border-violet-300 transition-all"
+                  >
+                    <div className="flex items-start justify-between gap-4">
+                      <div className="flex-1 min-w-0">
+                        <h3 className="font-semibold text-slate-900 mb-1">{clip.title}</h3>
+                        <p className="text-sm text-slate-500 mb-2">{clip.description}</p>
+                        <div className="flex items-center gap-3 text-xs text-slate-400">
+                          <span className="font-mono bg-slate-100 px-2 py-0.5 rounded">
+                            {clip.startTime} → {clip.endTime}
+                          </span>
+                          <span>
+                            {Math.round((clip.endMs - clip.startMs) / 60000)} min
+                          </span>
+                        </div>
+                        {clip.hook && (
+                          <p className="text-xs text-violet-600 mt-2 italic">
+                            "{clip.hook}"
+                          </p>
+                        )}
+                        {clip.topics && clip.topics.length > 0 && (
+                          <div className="flex gap-1 mt-2 flex-wrap">
+                            {clip.topics.map((topic, tidx) => (
+                              <Badge key={tidx} variant="outline" className="text-xs">
+                                {topic}
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      <Button
+                        size="sm"
+                        onClick={() => {
+                          toast({ title: "Creating clip...", description: "Setting up your new video" });
+                          createClipMutation.mutate({
+                            parentId: id,
+                            startMs: clip.startMs,
+                            endMs: clip.endMs,
+                            title: clip.title,
+                            description: clip.description
+                          }, {
+                            onSuccess: (newVideo) => {
+                              toast({ title: "Clip created!", description: "Opening in new editor" });
+                              setLocation(`/videos/${newVideo.id}`);
+                            },
+                            onError: () => toast({ variant: "destructive", title: "Failed", description: "Could not create clip" })
+                          });
+                        }}
+                        disabled={createClipMutation.isPending}
+                        className="bg-violet-600 hover:bg-violet-700 text-white shrink-0"
+                      >
+                        {createClipMutation.isPending ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <>
+                            <Play className="w-3 h-3 mr-1" />
+                            Create Clip
+                          </>
+                        )}
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
         </div>
 
         {/* Right Column - Thumbnail & Settings */}
@@ -603,25 +960,91 @@ export default function VideoEditor() {
             </div>
 
             <div className="space-y-3">
+              {/* Thumbnail + Title Paired Options */}
+              {video?.thumbnailOptions && Array.isArray(video.thumbnailOptions) && video.thumbnailOptions.length > 0 && (
+                <div className="space-y-2 mb-4">
+                  <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider">AI-Generated Options (Thumbnail + Title pairs):</p>
+                  {(video.thumbnailOptions as Array<{text: string, prompt: string, title?: string}>).map((option, idx) => (
+                    <label
+                      key={idx}
+                      className={cn(
+                        "flex items-start gap-3 p-3 rounded-lg border cursor-pointer transition-all",
+                        formData.thumbnailPrompt.includes(option.text)
+                          ? "border-primary bg-primary/5 ring-2 ring-primary/20"
+                          : "border-slate-200 hover:border-slate-300"
+                      )}
+                    >
+                      <input
+                        type="radio"
+                        name="thumbnailOption"
+                        checked={formData.thumbnailPrompt.includes(option.text)}
+                        onChange={() => setFormData(p => ({
+                          ...p,
+                          thumbnailPrompt: `${option.prompt}. TEXT OVERLAY: "${option.text}"${option.title ? `. SUBTITLE: "${option.title}"` : ""}`,
+                          // Also update title if this option has a paired title
+                          ...(option.title ? { title: option.title } : {})
+                        }))}
+                        className="w-4 h-4 text-primary mt-1"
+                      />
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-2 mb-1">
+                          <span className="inline-block px-2 py-0.5 bg-slate-900 text-white text-xs font-bold rounded">
+                            {option.text}
+                          </span>
+                        </div>
+                        {option.title && (
+                          <span className="block text-sm font-medium text-slate-700 mb-1">→ {option.title}</span>
+                        )}
+                        <span className="text-xs text-slate-400 line-clamp-1">{option.prompt}</span>
+                      </div>
+                    </label>
+                  ))}
+                </div>
+              )}
+
               <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider">Image Prompt</label>
               <textarea
                 value={formData.thumbnailPrompt}
                 onChange={(e) => setFormData(p => ({ ...p, thumbnailPrompt: e.target.value }))}
-                className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm focus:border-primary outline-none min-h-[80px] resize-none"
-                placeholder="Describe the image you want..."
+                className="w-full px-3 py-2 rounded-lg border border-slate-200 text-sm focus:border-primary outline-none min-h-[200px] resize-y font-mono"
+                placeholder={`Hyper-realistic, close-up, dramatic lighting, 8k, vibrant colors, expressive facial expression, [describe scene here], business casual clothing, 16:9 aspect ratio, high contrast, thumbnail style.
+
+SCENE OPTIONS: shocked expression, frustrated face pointing at whiteboard, confident smile with arms crossed, concerned look holding document, excited expression.
+
+SPEAKER IMAGE: If uploaded, the speaker's background will be removed and they will be incorporated as a photorealistic avatar on the right side of the frame.
+
+TEXT OVERLAY: "YOUR TEXT HERE"`}
               />
+              {video?.speakerImageUrl && (
+                <p className="text-xs text-amber-600 mt-1">
+                  📸 Speaker image will be integrated into the generated thumbnail with background removed.
+                </p>
+              )}
 
               <div className="flex gap-2 flex-wrap">
                 <button
-                  onClick={() => generateThumbMutation.mutate({ id, prompt: formData.thumbnailPrompt }, {
-                    onSuccess: () => refetch()
-                  })}
-                  disabled={generateThumbMutation.isPending || !formData.thumbnailPrompt}
+                  onClick={() => {
+                    if (!formData.thumbnailPrompt) {
+                      toast({ variant: "destructive", title: "Missing prompt", description: "Please enter a thumbnail prompt first" });
+                      return;
+                    }
+                    toast({ title: "Generating...", description: "Creating your thumbnail with AI" });
+                    generateThumbMutation.mutate({ id, prompt: formData.thumbnailPrompt }, {
+                      onSuccess: () => {
+                        toast({ title: "Thumbnail generated!", description: "Your new thumbnail is ready" });
+                        refetch();
+                      },
+                      onError: (err) => {
+                        toast({ variant: "destructive", title: "Generation failed", description: err.message || "Could not generate thumbnail" });
+                      }
+                    });
+                  }}
+                  disabled={generateThumbMutation.isPending}
                   className="flex-1 flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 text-white py-2.5 rounded-xl text-sm font-medium transition-all disabled:opacity-50"
                   data-testid="button-generate-thumbnail"
                 >
-                  <Wand2 className="w-4 h-4" />
-                  Generate New
+                  {generateThumbMutation.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
+                  {generateThumbMutation.isPending ? "Generating..." : "Generate New"}
                 </button>
 
                 <div className="relative">
@@ -713,16 +1136,22 @@ export default function VideoEditor() {
                   </div>
                   <div className="flex-1 min-w-0">
                     <p className="text-xs font-semibold text-slate-900 truncate">Speaker Image Added</p>
-                    <p className="text-[10px] text-slate-500 truncate">Will be included in AI generation</p>
+                    <p className="text-[10px] text-slate-500">AI will recreate this person in thumbnail style</p>
                   </div>
-                  <button 
+                  <button
                     onClick={() => updateMutation.mutate({ id, speakerImageUrl: null }, { onSuccess: () => refetch() })}
                     className="text-slate-400 hover:text-red-500 transition-colors p-1"
+                    title="Remove speaker image"
                   >
                     <RefreshCw className="w-4 h-4" />
                   </button>
                 </div>
               )}
+
+              {/* Speaker image recommendation */}
+              <p className="text-xs text-slate-400 mt-2">
+                📸 <strong>Speaker image tip:</strong> Use 512×512 px minimum (1024×1024 ideal) for best AI recreation of the person's likeness.
+              </p>
             </div>
           </section>
 
@@ -810,60 +1239,25 @@ export default function VideoEditor() {
                 {confidentialityCheck.segments && (confidentialityCheck.segments as any[]).length > 0 && (
                   <div className="space-y-2">
                     <h3 className="text-sm font-semibold text-slate-800">Flagged Segments</h3>
+                    <p className="text-xs text-slate-500 mb-2">
+                      Review each segment. Adjust start/end times if needed and click "Save Times". Then choose to <strong>Cut</strong> (remove from video) or <strong>Ignore</strong> (keep in video). You can change your decision anytime before publishing.
+                    </p>
                     {(confidentialityCheck.segments as any[]).map((seg: any, idx: number) => {
                       const isResolved = seg.resolutionStatus === "resolved";
                       const isIgnored = seg.resolutionStatus === "ignored";
                       const isPending = !seg.resolutionStatus || seg.resolutionStatus === "pending";
-                      
+
                       return (
-                        <div 
+                        <SegmentCard
                           key={seg.id || idx}
-                          className={cn(
-                            "p-3 rounded-lg border text-sm",
-                            isResolved ? "bg-green-50 border-green-200 opacity-60" :
-                            isIgnored ? "bg-slate-50 border-slate-200 opacity-60" :
-                            seg.severity === "high" ? "bg-red-50 border-red-200" :
-                            seg.severity === "medium" ? "bg-amber-50 border-amber-200" :
-                            "bg-blue-50 border-blue-200"
-                          )}
-                        >
-                          <div className="flex items-start justify-between gap-2 mb-1">
-                            <div className="flex items-center gap-2">
-                              <Badge 
-                                variant={seg.severity === "high" ? "destructive" : "secondary"}
-                                className={cn(
-                                  "text-xs capitalize",
-                                  seg.severity === "medium" && "bg-amber-100 text-amber-800"
-                                )}
-                              >
-                                {seg.severity}
-                              </Badge>
-                              <span className="text-xs text-slate-500">
-                                {seg.startTime} - {seg.endTime}
-                              </span>
-                              <Badge variant="outline" className="text-xs capitalize">
-                                {seg.category?.replace("_", " ")}
-                              </Badge>
-                            </div>
-                            {isResolved && (
-                              <Badge variant="outline" className="bg-green-100 text-green-700 text-xs">
-                                <CheckCircle2 className="w-3 h-3 mr-1" /> Resolved
-                              </Badge>
-                            )}
-                            {isIgnored && (
-                              <Badge variant="outline" className="bg-slate-100 text-slate-600 text-xs">
-                                Ignored
-                              </Badge>
-                            )}
-                          </div>
-                          <p className="text-slate-700">{seg.reason}</p>
-                          {seg.resolvedAt && (
-                            <p className="text-xs text-slate-400 mt-1">
-                              {isResolved ? "Resolved" : "Ignored"} on {new Date(seg.resolvedAt).toLocaleDateString()}
-                              {seg.resolutionNote && ` - ${seg.resolutionNote}`}
-                            </p>
-                          )}
-                        </div>
+                          segment={seg}
+                          idx={idx}
+                          isResolved={isResolved}
+                          isIgnored={isIgnored}
+                          isPending={isPending}
+                          onUpdate={(segmentId, data) => updateSegmentMutation.mutate({ segmentId, ...data })}
+                          isUpdating={updateSegmentMutation.isPending}
+                        />
                       );
                     })}
                   </div>

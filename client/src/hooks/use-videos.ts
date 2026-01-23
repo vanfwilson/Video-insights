@@ -56,22 +56,51 @@ export function useVideoStatus(id: number, enabled: boolean) {
   });
 }
 
-// POST /api/upload
-export function useUploadVideo() {
+// POST /api/upload (with progress tracking)
+export function useUploadVideo(onProgress?: (progress: number) => void) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (formData: FormData) => {
-      const res = await fetch(api.videos.upload.path, {
-        method: api.videos.upload.method,
-        body: formData,
-        credentials: "include",
+      return new Promise<Video>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+
+        xhr.upload.addEventListener('progress', (event) => {
+          if (event.lengthComputable && onProgress) {
+            const progress = Math.round((event.loaded / event.total) * 100);
+            onProgress(progress);
+          }
+        });
+
+        xhr.addEventListener('load', () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            try {
+              const data = JSON.parse(xhr.responseText);
+              resolve(parseWithLogging<Video>(api.videos.upload.responses[201], data, "videos.upload"));
+            } catch {
+              reject(new Error("Invalid response"));
+            }
+          } else {
+            try {
+              const error = JSON.parse(xhr.responseText);
+              reject(new Error(error.message || "Upload failed"));
+            } catch {
+              reject(new Error("Upload failed"));
+            }
+          }
+        });
+
+        xhr.addEventListener('error', () => {
+          reject(new Error("Network error during upload"));
+        });
+
+        xhr.addEventListener('abort', () => {
+          reject(new Error("Upload cancelled"));
+        });
+
+        xhr.open('POST', api.videos.upload.path);
+        xhr.withCredentials = true;
+        xhr.send(formData);
       });
-      if (!res.ok) {
-        const error = await res.json().catch(() => ({}));
-        throw new Error(error.message || "Upload failed");
-      }
-      const data = await res.json();
-      return parseWithLogging<Video>(api.videos.upload.responses[201], data, "videos.upload");
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: [api.videos.list.path] });
@@ -266,5 +295,60 @@ export function useAnalyzeContentEnd() {
       if (!res.ok) throw new Error("Failed to analyze content end");
       return await res.json() as ContentEndAnalysis;
     },
+  });
+}
+
+// POST /api/videos/:id/suggest-clips - AI suggests standalone clips
+export interface ClipSuggestion {
+  title: string;
+  description: string;
+  startMs: number;
+  endMs: number;
+  startTime: string;
+  endTime: string;
+  hook: string;
+  topics: string[];
+}
+
+export function useSuggestClips() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (id: number) => {
+      const res = await fetch(`/api/videos/${id}/suggest-clips`, {
+        method: "POST",
+        credentials: "include",
+      });
+      if (!res.ok) throw new Error("Failed to suggest clips");
+      return await res.json() as { clips: ClipSuggestion[] };
+    },
+    onSuccess: (_, id) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/videos", id] });
+    }
+  });
+}
+
+// POST /api/videos/:id/create-clip - Create a new video from a clip suggestion
+export function useCreateClip() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ parentId, startMs, endMs, title, description }: {
+      parentId: number;
+      startMs: number;
+      endMs: number;
+      title?: string;
+      description?: string;
+    }) => {
+      const res = await fetch(`/api/videos/${parentId}/create-clip`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ startMs, endMs, title, description }),
+      });
+      if (!res.ok) throw new Error("Failed to create clip");
+      return await res.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/videos"] });
+    }
   });
 }

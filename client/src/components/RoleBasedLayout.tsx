@@ -18,16 +18,11 @@ import { Button } from "@/components/ui/button";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
   Video,
-  Upload,
   Search,
   Users,
-  Workflow,
   LogOut,
-  Scissors,
   Building2,
   Target,
-  Cloud,
-  FolderInput,
   User,
 } from "lucide-react";
 
@@ -45,24 +40,6 @@ const navItems: NavItem[] = [
     title: "My Videos",
     url: "/",
     icon: Video,
-    roles: ["superadmin", "admin", "creative"],
-  },
-  {
-    title: "Upload",
-    url: "/upload",
-    icon: Upload,
-    roles: ["superadmin", "admin", "creative"],
-  },
-  {
-    title: "Cloud Storage",
-    url: "/cloud-storage",
-    icon: Cloud,
-    roles: ["superadmin", "admin", "creative"],
-  },
-  {
-    title: "Import Progress",
-    url: "/import-progress",
-    icon: FolderInput,
     roles: ["superadmin", "admin", "creative"],
   },
   {
@@ -91,12 +68,6 @@ const adminItems: NavItem[] = [
     url: "/admin",
     icon: Users,
     roles: ["superadmin"],
-  },
-  {
-    title: "Workflow",
-    url: "/admin/workflow",
-    icon: Workflow,
-    roles: ["superadmin", "admin"],
   },
 ];
 
