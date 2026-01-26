@@ -7,6 +7,8 @@ import { useAuth } from "@/hooks/use-auth";
 import { Loader2 } from "lucide-react";
 import { useState } from "react";
 import RoleBasedLayout, { canAccessRoute, getDefaultRoute } from "@/components/RoleBasedLayout";
+import { ProcessingProvider } from "@/components/ProcessingOverlay";
+import { CutProgressProvider } from "@/components/CutProgressToast";
 
 import NotFound from "@/pages/not-found";
 import VideoList from "@/pages/VideoList";
@@ -21,12 +23,14 @@ import WorkbookSWOT from "@/pages/WorkbookSWOT";
 import WorkbookRootCause from "@/pages/WorkbookRootCause";
 import WorkbookTimeAudit from "@/pages/WorkbookTimeAudit";
 import WorkbookActionPlan from "@/pages/WorkbookActionPlan";
-import Leads from "@/pages/Leads";
+import LocalBusinessResearch from "@/pages/LocalBusinessResearch";
+import LocalBusinessDetail from "@/pages/LocalBusinessDetail";
 import SwotAnalysisPage from "@/pages/SwotAnalysisPage";
 import SemanticSearch from "@/pages/SemanticSearch";
 import ClipReview from "@/pages/ClipReview";
 import VideoWorkflow from "@/pages/VideoWorkflow";
 import Profile from "@/pages/Profile";
+import CaptionsPage from "@/pages/CaptionsPage";
 
 type UserRole = "superadmin" | "admin" | "creative" | "search" | "pickone" | undefined;
 
@@ -313,13 +317,16 @@ function Router() {
           <RouteGuard component={SemanticSearch} path="/search" />
         </Route>
         <Route path="/leads">
-          <RouteGuard component={Leads} path="/leads" />
+          <RouteGuard component={LocalBusinessResearch} path="/leads" />
         </Route>
         <Route path="/leads/list">
-          <RouteGuard component={Leads} path="/leads/list" />
+          <RouteGuard component={LocalBusinessResearch} path="/leads/list" />
         </Route>
         <Route path="/leads/view/:id">
-          {() => <RouteGuard component={Leads} path="/leads/view/:id" />}
+          {() => <RouteGuard component={LocalBusinessResearch} path="/leads/view/:id" />}
+        </Route>
+        <Route path="/local-business/:clientId/:businessId">
+          {() => <RouteGuard component={LocalBusinessDetail} path="/local-business/:clientId/:businessId" />}
         </Route>
         <Route path="/swot">
           <RouteGuard component={SwotAnalysisPage} path="/swot" />
@@ -335,6 +342,9 @@ function Router() {
         </Route>
         <Route path="/videos/:id/clips">
           {() => <RouteGuard component={ClipReview} path="/videos/:id/clips" />}
+        </Route>
+        <Route path="/videos/:id/captions">
+          {() => <RouteGuard component={CaptionsPage} path="/videos/:id/captions" />}
         </Route>
         <Route path="/profile">
           <RouteGuard component={Profile} path="/profile" />
@@ -360,8 +370,12 @@ function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <TooltipProvider>
-        <Toaster />
-        <Router />
+        <ProcessingProvider>
+          <CutProgressProvider>
+            <Toaster />
+            <Router />
+          </CutProgressProvider>
+        </ProcessingProvider>
       </TooltipProvider>
     </QueryClientProvider>
   );

@@ -15,12 +15,38 @@ import axios from "axios";
 import { generateVerifiedSwotAnalysis, SWOT_MODEL, OPENROUTER_MODELS, getModelInfo, openrouter } from "./services/openrouter";
 import { generateSwotReportHtml } from "./services/pdfGenerator";
 import { db } from "./db";
-import { videos, users, companies, userSocialAccounts, type UserRole } from "@shared/schema";
+import { videos, users, companies, userSocialAccounts, videoOperations, type UserRole } from "@shared/schema";
 import { eq } from "drizzle-orm";
 import { exec } from "child_process";
 import { promisify } from "util";
 
 const execAsync = promisify(exec);
+
+// In-memory progress store for FFmpeg operations
+// Key: operationId, Value: progress data
+const operationProgress = new Map<number, {
+  operationId: number;
+  videoId: number;
+  stage: 'submitted' | 'downloading' | 'processing' | 'uploading' | 'complete' | 'failed';
+  percent: number;
+  message: string;
+  frame?: number;
+  fps?: number;
+  time?: string;
+  bitrate?: string;
+  speed?: string;
+  updatedAt: number;
+}>();
+
+// Auto-cleanup old progress entries after 30 minutes
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, value] of operationProgress) {
+    if (now - value.updatedAt > 30 * 60 * 1000) {
+      operationProgress.delete(key);
+    }
+  }
+}, 5 * 60 * 1000);
 
 // Configure Multer - 4GB limit for large video files (Zoom recordings, etc.)
 const upload = multer({
@@ -550,6 +576,571 @@ ${transcript.substring(0, 30000)}`
 
     return result.join('\n');
   }
+
+  // ========== IMMEDIATE VIDEO CUT OPERATIONS (with reversibility) ==========
+
+  // Get next version number for a video
+  async function getNextVideoVersion(videoId: number): Promise<number> {
+    const ops = await db.select().from(videoOperations).where(eq(videoOperations.videoId, videoId));
+    if (ops.length === 0) return 1;
+    return Math.max(...ops.map(op => op.version)) + 1;
+  }
+
+  // Apply trim NOW (immediately process the video)
+  app.post("/api/videos/:id/apply-trim", isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+    try {
+      const id = Number(req.params.id);
+      const video = await storage.getVideo(id);
+      if (!video) return res.status(404).json({ message: "Video not found" });
+      if (video.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      const { trimStartMs, trimEndMs } = req.body;
+
+      // Validate
+      if (trimStartMs === undefined && trimEndMs === undefined) {
+        return res.status(400).json({ message: "Provide trimStartMs and/or trimEndMs" });
+      }
+
+      const inputPath = video.storagePath;
+      const version = await getNextVideoVersion(id);
+      const ext = path.extname(inputPath) || '.mp4'; // Default to .mp4 if no extension
+      const baseName = path.basename(inputPath, path.extname(inputPath));
+      const outputFileName = `${baseName}_v${version}${ext}`;
+      const outputPath = path.join(path.dirname(inputPath), outputFileName);
+
+      console.log(`[ApplyTrim] Video ${id}: v${version} - trimming ${trimStartMs || 0}ms to ${trimEndMs || 'end'} (async)`);
+
+      // Log the operation as "processing"
+      const [operation] = await db.insert(videoOperations).values({
+        videoId: id,
+        userId,
+        operationType: trimStartMs ? "trim_start" : "trim_end",
+        startMs: trimStartMs || null,
+        endMs: trimEndMs || null,
+        inputFile: inputPath,
+        outputFile: outputPath,
+        version,
+        description: `Processing: Trim ${trimStartMs || 0}ms to ${trimEndMs || 'end'}`,
+      }).returning();
+
+      // Check if FFmpeg API is configured (direct call, no n8n middleware)
+      const ffmpegApiUrl = process.env.FFMPEG_API_URL;
+      const ffmpegApiKey = process.env.FFMPEG_API_KEY;
+      const appBaseUrl = process.env.APP_BASE_URL || `http://${req.headers.host}`;
+
+      if (ffmpegApiUrl && ffmpegApiKey) {
+        // Use FFmpeg API directly for processing (offload to remote server)
+        console.log(`[ApplyTrim] Using FFmpeg API at ${ffmpegApiUrl}`);
+
+        const videoUrl = `${appBaseUrl}/uploads/${path.basename(inputPath)}`;
+        const callbackUrl = `${appBaseUrl}/api/videos/cut-complete`;
+
+        try {
+          await axios.post(`${ffmpegApiUrl}/cut`, {
+            videoId: id,
+            operationId: operation.id,
+            version,
+            operationType: 'trim',
+            videoUrl,
+            startMs: trimStartMs || 0,
+            endMs: trimEndMs || null,
+            callbackUrl,
+          }, {
+            headers: { 'X-Api-Key': ffmpegApiKey },
+            timeout: 10000  // 10s to accept job (not process it)
+          });
+
+          return res.json({
+            success: true,
+            processing: true,
+            operationId: operation.id,
+            version,
+            message: `Trim started on remote server. Processing in background...`,
+          });
+        } catch (ffmpegErr: any) {
+          console.error(`[ApplyTrim] FFmpeg API failed, falling back to local:`, ffmpegErr.message);
+          // Fall through to local processing
+        }
+      }
+
+      // Return immediately (local processing)
+      res.json({
+        success: true,
+        processing: true,
+        operationId: operation.id,
+        version,
+        message: `Trim started. Processing locally in background...`,
+      });
+
+      // Process in background
+      trimVideo(inputPath, outputPath, trimStartMs || 0, trimEndMs)
+        .then(async () => {
+          console.log(`[ApplyTrim] Video ${id}: v${version} - completed successfully`);
+          await db.update(videoOperations)
+            .set({ description: `Trimmed video: ${trimStartMs || 0}ms to ${trimEndMs || 'end'}` })
+            .where(eq(videoOperations.id, operation.id));
+          await storage.updateVideo(id, {
+            storagePath: outputPath,
+            trimStartMs: 0,
+            trimEndMs: null,
+            status: "ready_to_edit",
+          });
+          // Adjust captions if they exist
+          if (video.transcript && trimStartMs) {
+            const adjustedTranscript = adjustCaptions(video.transcript, trimStartMs);
+            await storage.updateVideo(id, { transcript: adjustedTranscript });
+          }
+        })
+        .catch(async (err) => {
+          console.error(`[ApplyTrim] Video ${id}: v${version} - failed:`, err.message);
+          await db.update(videoOperations)
+            .set({ description: `FAILED: ${err.message}`, isReverted: true })
+            .where(eq(videoOperations.id, operation.id));
+        });
+    } catch (err: any) {
+      console.error("Apply trim error:", err);
+      res.status(500).json({ message: "Failed to apply trim", error: err.message });
+    }
+  });
+
+  // Apply a single confidentiality segment cut NOW
+  app.post("/api/videos/:id/apply-cut", isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+    try {
+      const id = Number(req.params.id);
+      const video = await storage.getVideo(id);
+      if (!video) return res.status(404).json({ message: "Video not found" });
+      if (video.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      const { startTime, endTime, segmentId } = req.body;
+
+      if (!startTime || !endTime) {
+        return res.status(400).json({ message: "Provide startTime and endTime (HH:MM:SS format)" });
+      }
+
+      const inputPath = video.storagePath;
+      const version = await getNextVideoVersion(id);
+      const ext = path.extname(inputPath) || '.mp4';
+      const baseName = path.basename(inputPath, path.extname(inputPath));
+      const outputFileName = `${baseName}_v${version}${ext}`;
+      const outputPath = path.join(path.dirname(inputPath), outputFileName);
+
+      const startMs = parseTimeToMs(startTime);
+      const endMs = parseTimeToMs(endTime);
+
+      if (startMs === null || endMs === null) {
+        return res.status(400).json({ message: "Invalid time format. Use HH:MM:SS or MM:SS" });
+      }
+
+      console.log(`[ApplyCut] Video ${id}: v${version} - cutting ${startTime} to ${endTime}`);
+
+      // Log the operation as "processing"
+      const [operation] = await db.insert(videoOperations).values({
+        videoId: id,
+        userId,
+        operationType: "cut_segment",
+        startMs,
+        endMs,
+        inputFile: inputPath,
+        outputFile: outputPath,
+        version,
+        confidentialitySegmentId: segmentId || null,
+        description: `Processing: Cut segment ${startTime} to ${endTime}`,
+      }).returning();
+
+      // Check if FFmpeg API is configured (direct call, no n8n middleware)
+      const ffmpegApiUrl = process.env.FFMPEG_API_URL;
+      const ffmpegApiKey = process.env.FFMPEG_API_KEY;
+      const appBaseUrl = process.env.APP_BASE_URL || `http://${req.headers.host}`;
+
+      if (ffmpegApiUrl && ffmpegApiKey) {
+        // Use FFmpeg API directly for processing (offload to remote server)
+        console.log(`[ApplyCut] Using FFmpeg API at ${ffmpegApiUrl}`);
+
+        const videoUrl = `${appBaseUrl}/uploads/${path.basename(inputPath)}`;
+        const callbackUrl = `${appBaseUrl}/api/videos/cut-complete`;
+        const progressUrl = `${appBaseUrl}/api/videos/cut-progress`;
+
+        // Initialize progress in memory
+        operationProgress.set(operation.id, {
+          operationId: operation.id,
+          videoId: id,
+          stage: 'submitted',
+          percent: 5,
+          message: 'Submitting to FFmpeg server...',
+          updatedAt: Date.now(),
+        });
+
+        try {
+          await axios.post(`${ffmpegApiUrl}/cut`, {
+            videoId: id,
+            operationId: operation.id,
+            version,
+            operationType: 'cut_segment',
+            videoUrl,
+            cutStartTime: startTime,
+            cutEndTime: endTime,
+            callbackUrl,
+            progressUrl,  // NEW: FFmpeg server will POST progress updates here
+          }, {
+            headers: { 'X-Api-Key': ffmpegApiKey },
+            timeout: 10000  // 10s to accept job (not process it)
+          });
+
+          return res.json({
+            success: true,
+            processing: true,
+            operationId: operation.id,
+            version,
+            message: `Cut started on remote server. Processing in background...`,
+          });
+        } catch (ffmpegErr: any) {
+          console.error(`[ApplyCut] FFmpeg API failed, falling back to local:`, ffmpegErr.message);
+          // Fall through to local processing
+        }
+      }
+
+      // Local processing (fallback or default)
+      res.json({
+        success: true,
+        processing: true,
+        operationId: operation.id,
+        version,
+        message: `Cut started. Processing locally in background...`,
+      });
+
+      // Process in background (after response sent)
+      processVideoWithCuts(inputPath, outputPath, 0, null, [{ startTime, endTime }])
+        .then(async () => {
+          console.log(`[ApplyCut] Video ${id}: v${version} - completed successfully`);
+          await db.update(videoOperations)
+            .set({ description: `Cut segment: ${startTime} to ${endTime}` })
+            .where(eq(videoOperations.id, operation.id));
+          await storage.updateVideo(id, { storagePath: outputPath, status: "ready_to_edit" });
+        })
+        .catch(async (err) => {
+          console.error(`[ApplyCut] Video ${id}: v${version} - failed:`, err.message);
+          await db.update(videoOperations)
+            .set({ description: `FAILED: ${err.message}`, isReverted: true })
+            .where(eq(videoOperations.id, operation.id));
+        });
+
+    } catch (err: any) {
+      console.error("Apply cut error:", err);
+      res.status(500).json({ message: "Failed to start cut", error: err.message });
+    }
+  });
+
+  // Callback endpoint for FFmpeg API video cut completion (public - ffmpeg server calls this)
+  app.post("/api/videos/cut-complete", async (req, res) => {
+    try {
+      const { videoId, operationId, version, success, outputFile, error, outputUrl } = req.body;
+
+      console.log(`[CutComplete] Received callback for video ${videoId}, operation ${operationId}, success=${success}`);
+
+      if (!videoId || !operationId) {
+        return res.status(400).json({ message: "Missing videoId or operationId" });
+      }
+
+      if (success) {
+        // Download the processed file from ffmpeg server if outputUrl provided
+        if (outputUrl) {
+          const outputFileName = `processed_v${version}_${Date.now()}.mp4`;
+          const outputPath = path.join('uploads', outputFileName);
+
+          console.log(`[CutComplete] Downloading processed file from ${outputUrl}`);
+          const response = await axios.get(outputUrl, { responseType: 'stream' });
+          const writer = fs.createWriteStream(outputPath);
+          response.data.pipe(writer);
+
+          await new Promise((resolve, reject) => {
+            writer.on('finish', resolve);
+            writer.on('error', reject);
+          });
+
+          // Update video to point to new file
+          await storage.updateVideo(videoId, {
+            storagePath: outputPath,
+            status: "ready_to_edit",
+          });
+
+          // Update operation as complete
+          await db.update(videoOperations)
+            .set({
+              description: `Cut completed via FFmpeg API`,
+              outputFile: outputPath
+            })
+            .where(eq(videoOperations.id, operationId));
+
+          console.log(`[CutComplete] Video ${videoId} updated to ${outputPath}`);
+
+          // Trigger automatic retranscription in background
+          triggerRetranscription(videoId, outputPath).catch(err => {
+            console.error(`[CutComplete] Auto-retranscription failed for video ${videoId}:`, err.message);
+          });
+        } else {
+          // Just mark as complete (file already in place)
+          await db.update(videoOperations)
+            .set({ description: `Cut completed` })
+            .where(eq(videoOperations.id, operationId));
+
+          await storage.updateVideo(videoId, { status: "ready_to_edit" });
+
+          // Trigger automatic retranscription in background
+          const video = await storage.getVideo(videoId);
+          if (video?.storagePath) {
+            triggerRetranscription(videoId, video.storagePath).catch(err => {
+              console.error(`[CutComplete] Auto-retranscription failed for video ${videoId}:`, err.message);
+            });
+          }
+        }
+
+        res.json({ success: true, message: "Video updated, retranscription started" });
+      } else {
+        // Mark operation as failed
+        await db.update(videoOperations)
+          .set({
+            description: `FAILED: ${error || 'Unknown error'}`,
+            isReverted: true
+          })
+          .where(eq(videoOperations.id, operationId));
+
+        await storage.updateVideo(videoId, { status: "ready_to_edit" });
+
+        console.log(`[CutComplete] Operation ${operationId} failed: ${error}`);
+        res.json({ success: false, message: error });
+      }
+    } catch (err: any) {
+      console.error("[CutComplete] Error processing callback:", err);
+      res.status(500).json({ message: err.message });
+    }
+  });
+
+  // Progress webhook for FFmpeg server to POST updates (public - no auth needed)
+  app.post("/api/videos/cut-progress", async (req, res) => {
+    try {
+      const { operationId, videoId, stage, percent, message, frame, fps, time, bitrate, speed } = req.body;
+
+      if (!operationId) {
+        return res.status(400).json({ message: "Missing operationId" });
+      }
+
+      console.log(`[CutProgress] Op ${operationId}: ${stage} ${percent}% - ${message || ''} ${time || ''} ${speed || ''}`);
+
+      operationProgress.set(operationId, {
+        operationId,
+        videoId,
+        stage: stage || 'processing',
+        percent: percent || 0,
+        message: message || '',
+        frame,
+        fps,
+        time,
+        bitrate,
+        speed,
+        updatedAt: Date.now(),
+      });
+
+      res.json({ success: true });
+    } catch (err: any) {
+      console.error("[CutProgress] Error:", err);
+      res.status(500).json({ message: err.message });
+    }
+  });
+
+  // Get progress for an operation (frontend polls this)
+  app.get("/api/videos/:videoId/operation/:operationId/progress", async (req, res) => {
+    try {
+      const operationId = Number(req.params.operationId);
+      const progress = operationProgress.get(operationId);
+
+      if (progress) {
+        res.json(progress);
+      } else {
+        // No progress yet - return initial state
+        res.json({
+          operationId,
+          videoId: Number(req.params.videoId),
+          stage: 'submitted',
+          percent: 5,
+          message: 'Waiting for server...',
+          updatedAt: Date.now(),
+        });
+      }
+    } catch (err: any) {
+      res.status(500).json({ message: err.message });
+    }
+  });
+
+  // Get operation history for a video
+  app.get("/api/videos/:id/operations", isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+    try {
+      const id = Number(req.params.id);
+      const video = await storage.getVideo(id);
+      if (!video) return res.status(404).json({ message: "Video not found" });
+      if (video.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      const ops = await db.select().from(videoOperations)
+        .where(eq(videoOperations.videoId, id))
+        .orderBy(videoOperations.version);
+
+      res.json(ops);
+    } catch (err: any) {
+      console.error("Get operations error:", err);
+      res.status(500).json({ message: "Failed to get operations" });
+    }
+  });
+
+  // Undo an operation (revert to previous version)
+  app.post("/api/videos/:id/undo", isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+    try {
+      const id = Number(req.params.id);
+      const video = await storage.getVideo(id);
+      if (!video) return res.status(404).json({ message: "Video not found" });
+      if (video.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      // Get all operations for this video
+      const ops = await db.select().from(videoOperations)
+        .where(eq(videoOperations.videoId, id))
+        .orderBy(videoOperations.version);
+
+      // Find the last non-reverted operation
+      const lastOp = ops.filter(op => !op.isReverted).pop();
+      if (!lastOp) {
+        return res.status(400).json({ message: "No operations to undo" });
+      }
+
+      // Check if the input file still exists
+      if (!fs.existsSync(lastOp.inputFile)) {
+        return res.status(400).json({ message: "Previous version file no longer exists" });
+      }
+
+      console.log(`[Undo] Video ${id}: reverting from v${lastOp.version} to input file`);
+
+      // Mark operation as reverted
+      await db.update(videoOperations)
+        .set({
+          isReverted: true,
+          revertedAt: new Date(),
+          revertedBy: userId,
+        })
+        .where(eq(videoOperations.id, lastOp.id));
+
+      // Log the undo operation
+      const undoVersion = await getNextVideoVersion(id);
+      await db.insert(videoOperations).values({
+        videoId: id,
+        userId,
+        operationType: "undo",
+        inputFile: lastOp.outputFile,
+        outputFile: lastOp.inputFile,
+        version: undoVersion,
+        description: `Undo: reverted from v${lastOp.version}`,
+      });
+
+      // Update video to point back to previous file
+      const updated = await storage.updateVideo(id, {
+        storagePath: lastOp.inputFile,
+      });
+
+      res.json({
+        success: true,
+        message: `Reverted to previous version`,
+        revertedOperation: lastOp,
+        video: updated,
+      });
+    } catch (err: any) {
+      console.error("Undo error:", err);
+      res.status(500).json({ message: "Failed to undo operation", error: err.message });
+    }
+  });
+
+  // Re-transcribe a video (after trim/cut operations)
+  app.post("/api/videos/:id/retranscribe", isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+    try {
+      const id = Number(req.params.id);
+      const video = await storage.getVideo(id);
+      if (!video) return res.status(404).json({ message: "Video not found" });
+      if (video.userId !== userId) return res.status(403).json({ message: "Access denied" });
+
+      if (!video.storagePath) {
+        return res.status(400).json({ message: "No video file available" });
+      }
+
+      // Mark as transcribing
+      await storage.updateVideo(id, { status: "transcribing" });
+
+      // Return immediately - process in background
+      res.json({
+        success: true,
+        message: "Transcription started. This may take a few minutes.",
+      });
+
+      // Process in background
+      const publicBaseUrl = process.env.PUBLIC_BASE_URL || `http://${req.headers.host}`;
+      const filename = path.basename(video.storagePath);
+      const publicUrl = `${publicBaseUrl}/uploads/${filename}`;
+
+      console.log(`[ReTranscribe] Video ${id}: sending to transcription API: ${publicUrl}`);
+
+      try {
+        const params = new URLSearchParams();
+        params.append('video_url', publicUrl);
+        params.append('language_code', 'en');
+
+        const response = await axios.post('http://72.60.225.136:8001/transcribe', params, {
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          timeout: 300000
+        });
+
+        const { text, srt } = response.data || {};
+        const rawTranscript = srt || text;
+
+        if (!rawTranscript) {
+          throw new Error("No transcript returned from API");
+        }
+
+        // Strip milliseconds from SRT timecodes (00:01:23,456 --> 00:01:23)
+        const transcript = stripMillisecondsFromSrt(rawTranscript);
+
+        await storage.updateVideo(id, {
+          status: "ready_to_edit",
+          transcript: transcript,
+        });
+
+        console.log(`[ReTranscribe] Video ${id}: transcription complete, ${transcript.length} chars`);
+
+        // Regenerate metadata with new transcript
+        generateMetadata(id, transcript).catch(err => {
+          console.error(`[ReTranscribe] Video ${id}: metadata generation failed:`, err.message);
+        });
+
+      } catch (err: any) {
+        console.error(`[ReTranscribe] Video ${id}: failed:`, err.message);
+        await storage.updateVideo(id, {
+          status: "ready_to_edit", // Don't mark as failed, just keep old transcript
+          errorMessage: `Re-transcription failed: ${err.message}`,
+        });
+      }
+    } catch (err: any) {
+      console.error("Re-transcribe error:", err);
+      res.status(500).json({ message: "Failed to start transcription", error: err.message });
+    }
+  });
 
   // ========== VIDEO ENHANCEMENT ROUTES ==========
 
@@ -1409,6 +2000,168 @@ Respond with JSON only:
     }
   });
 
+  // ========== VIDEO CAPTIONS (multi-language) ==========
+
+  // GET /api/videos/:id/captions - List all captions for a video
+  app.get('/api/videos/:id/captions', isAuthenticated, async (req: any, res) => {
+    try {
+      const videoId = parseInt(req.params.id);
+      const captions = await storage.getVideoCaptions(videoId);
+      res.json(captions);
+    } catch (error: any) {
+      console.error("Error fetching captions:", error);
+      res.status(500).json({ message: error.message || "Failed to fetch captions" });
+    }
+  });
+
+  // POST /api/videos/:id/captions - Create/update caption for a language
+  app.post('/api/videos/:id/captions', isAuthenticated, async (req: any, res) => {
+    try {
+      const videoId = parseInt(req.params.id);
+      const { language, languageName, content, isOriginal } = req.body;
+
+      if (!language || !content) {
+        return res.status(400).json({ message: "Language and content are required" });
+      }
+
+      // Check if caption already exists for this language
+      const existing = await storage.getVideoCaption(videoId, language);
+
+      let caption;
+      if (existing) {
+        caption = await storage.updateVideoCaption(existing.id, {
+          content,
+          languageName: languageName || existing.languageName,
+          isOriginal: isOriginal ?? existing.isOriginal,
+        });
+      } else {
+        caption = await storage.createVideoCaption({
+          videoId,
+          language,
+          languageName: languageName || language.toUpperCase(),
+          content,
+          format: "srt",
+          isOriginal: isOriginal ?? false,
+          isAutoTranslated: false,
+        });
+      }
+
+      res.json(caption);
+    } catch (error: any) {
+      console.error("Error saving caption:", error);
+      res.status(500).json({ message: error.message || "Failed to save caption" });
+    }
+  });
+
+  // DELETE /api/videos/:id/captions/:language - Delete caption
+  app.delete('/api/videos/:id/captions/:language', isAuthenticated, async (req: any, res) => {
+    try {
+      const videoId = parseInt(req.params.id);
+      const language = req.params.language;
+
+      await storage.deleteVideoCaption(videoId, language);
+      res.json({ success: true });
+    } catch (error: any) {
+      console.error("Error deleting caption:", error);
+      res.status(500).json({ message: error.message || "Failed to delete caption" });
+    }
+  });
+
+  // POST /api/videos/captions/translate - Translate captions to multiple languages
+  app.post('/api/videos/captions/translate', isAuthenticated, async (req: any, res) => {
+    try {
+      const { videoId, sourceLanguage, targetLanguages } = req.body;
+
+      if (!videoId || !sourceLanguage || !targetLanguages || !Array.isArray(targetLanguages)) {
+        return res.status(400).json({ message: "videoId, sourceLanguage, and targetLanguages array are required" });
+      }
+
+      // Get source caption - try exact match first, then fall back to base language code
+      let sourceCaption = await storage.getVideoCaption(videoId, sourceLanguage);
+
+      // If not found and source has a region code (e.g., "en-US"), try base code (e.g., "en")
+      if (!sourceCaption && sourceLanguage.includes("-")) {
+        const baseLanguage = sourceLanguage.split("-")[0];
+        console.log(`[Caption Translation] Source ${sourceLanguage} not found, trying base language ${baseLanguage}`);
+        sourceCaption = await storage.getVideoCaption(videoId, baseLanguage);
+      }
+
+      if (!sourceCaption) {
+        return res.status(404).json({ message: `No caption found for source language: ${sourceLanguage}` });
+      }
+
+      console.log(`[Caption Translation] Found source caption with language: ${sourceCaption.language}`);
+
+      // Import translation service
+      const { translateSrt } = await import("./services/captionTranslation");
+      const { SUPPORTED_LANGUAGES } = await import("@shared/schema");
+
+      const translations: Record<string, string> = {};
+      const errors: Record<string, string> = {};
+
+      // Helper to add delay between API calls
+      const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+      // Translate to each target language (sequentially with delay to avoid rate limiting)
+      for (let i = 0; i < targetLanguages.length; i++) {
+        const targetLang = targetLanguages[i];
+        try {
+          const targetLangName = SUPPORTED_LANGUAGES[targetLang] || targetLang;
+          console.log(`[Caption Translation] Translating ${videoId} from ${sourceLanguage} to ${targetLang} (${i + 1}/${targetLanguages.length})`);
+
+          const translated = await translateSrt(
+            sourceCaption.content,
+            sourceLanguage,
+            targetLang,
+            targetLangName
+          );
+
+          translations[targetLang] = translated;
+
+          // Save the translated caption
+          const existing = await storage.getVideoCaption(videoId, targetLang);
+          if (existing) {
+            await storage.updateVideoCaption(existing.id, {
+              content: translated,
+              isAutoTranslated: true,
+            });
+          } else {
+            await storage.createVideoCaption({
+              videoId,
+              language: targetLang,
+              languageName: targetLangName,
+              content: translated,
+              format: "srt",
+              isOriginal: false,
+              isAutoTranslated: true,
+            });
+          }
+
+          console.log(`[Caption Translation] Saved translation for ${targetLang}`);
+
+          // Add delay between translations to avoid rate limiting (skip delay after last one)
+          if (i < targetLanguages.length - 1) {
+            console.log(`[Caption Translation] Waiting 1s before next translation...`);
+            await sleep(1000);
+          }
+        } catch (langError: any) {
+          console.error(`[Caption Translation] Error translating to ${targetLang}:`, langError.message || langError);
+          errors[targetLang] = langError.message || "Translation failed";
+
+          // Still add delay after errors to let the API recover
+          if (i < targetLanguages.length - 1) {
+            await sleep(2000);
+          }
+        }
+      }
+
+      res.json({ translations, errors: Object.keys(errors).length > 0 ? errors : undefined });
+    } catch (error: any) {
+      console.error("Error translating captions:", error);
+      res.status(500).json({ message: error.message || "Failed to translate captions" });
+    }
+  });
+
   // ========== ADMIN ROUTES ==========
   
   // Helper to get user with role from database
@@ -1695,6 +2448,55 @@ Respond with JSON only:
         website,
         ownerId: userId,
       });
+
+      // Trigger n8n local business research workflow asynchronously
+      const geo = zipCode || city || address;
+      if (geo) {
+        const webhookUrl = process.env.LEADS_WEBHOOK_URL;
+        if (webhookUrl) {
+          // Fire and forget - don't block the response
+          (async () => {
+            try {
+              const callbackUrl = process.env.APP_BASE_URL
+                ? `${process.env.APP_BASE_URL}/api/companies/webhook/research-results`
+                : process.env.PUBLIC_BASE_URL
+                  ? `${process.env.PUBLIC_BASE_URL}/api/companies/webhook/research-results`
+                  : 'https://app.askstephen.ai/api/companies/webhook/research-results';
+
+              const webhookPayload = {
+                domain: "askstephen.ai",
+                webapp: "Video-Publisher-AI",
+                source: "admin-company-create",
+                user_id: userId,
+                company_id: newCompany.id,
+                company_name: name,
+                keyword: industry || name,
+                geo,
+                address,
+                city,
+                state,
+                zip_code: zipCode,
+                search_types: ["competitor", "ideal_customer", "partner"],
+                verify_emails: false,
+                callback_url: callbackUrl,
+              };
+
+              console.log(`[Company Research] Triggering n8n workflow for company ${newCompany.id}:`, JSON.stringify(webhookPayload));
+
+              const response = await axios.post(webhookUrl, webhookPayload, { timeout: 30000 });
+              console.log(`[Company Research] n8n webhook response for company ${newCompany.id}:`, response.status);
+            } catch (webhookError: any) {
+              console.error(`[Company Research] Failed to trigger n8n for company ${newCompany.id}:`, webhookError.message);
+              // Don't fail the company creation if webhook fails
+            }
+          })();
+        } else {
+          console.log(`[Company Research] LEADS_WEBHOOK_URL not configured, skipping research trigger for company ${newCompany.id}`);
+        }
+      } else {
+        console.log(`[Company Research] No location data for company ${newCompany.id}, skipping research trigger`);
+      }
+
       res.status(201).json(newCompany);
     } catch (error) {
       console.error("Error creating company:", error);
@@ -1715,6 +2517,128 @@ Respond with JSON only:
     }
   });
 
+  // Trigger local business research for a company
+  app.post('/api/admin/companies/:id/research', requireSuperadmin, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+    try {
+      const companyId = parseInt(req.params.id);
+      const company = await storage.getCompany(companyId);
+
+      if (!company) {
+        return res.status(404).json({ message: "Company not found" });
+      }
+
+      const geo = company.zipCode || company.city || company.address;
+      if (!geo) {
+        return res.status(400).json({ message: "Company needs a location (ZIP, city, or address) to run research" });
+      }
+
+      const webhookUrl = process.env.LEADS_WEBHOOK_URL;
+      if (!webhookUrl) {
+        return res.status(500).json({ message: "LEADS_WEBHOOK_URL not configured" });
+      }
+
+      // Mark research as pending
+      await storage.updateCompany(companyId, {
+        metadata: {
+          ...((company.metadata as object) || {}),
+          researchStatus: 'pending',
+          researchTriggeredAt: new Date().toISOString(),
+          researchTriggeredBy: userId,
+        }
+      });
+
+      // Fire async - don't block response
+      (async () => {
+        try {
+          const callbackUrl = process.env.APP_BASE_URL
+            ? `${process.env.APP_BASE_URL}/api/companies/webhook/research-results`
+            : process.env.PUBLIC_BASE_URL
+              ? `${process.env.PUBLIC_BASE_URL}/api/companies/webhook/research-results`
+              : 'https://app.askstephen.ai/api/companies/webhook/research-results';
+
+          const webhookPayload = {
+            domain: "askstephen.ai",
+            webapp: "Video-Publisher-AI",
+            source: "admin-manual-research",
+            user_id: userId,
+            company_id: companyId,
+            company_name: company.name,
+            keyword: company.industry || company.name,
+            geo,
+            address: company.address,
+            city: company.city,
+            state: company.state,
+            zip_code: company.zipCode,
+            search_types: ["competitor", "ideal_customer", "partner"],
+            verify_emails: false,
+            callback_url: callbackUrl,
+          };
+
+          console.log(`[Company Research] Manual trigger for company ${companyId}:`, JSON.stringify(webhookPayload));
+
+          await storage.updateCompany(companyId, {
+            metadata: {
+              ...((company.metadata as object) || {}),
+              researchStatus: 'running',
+              researchTriggeredAt: new Date().toISOString(),
+            }
+          });
+
+          const response = await axios.post(webhookUrl, webhookPayload, { timeout: 30000 });
+          console.log(`[Company Research] n8n response for company ${companyId}:`, response.status);
+        } catch (webhookError: any) {
+          console.error(`[Company Research] Failed for company ${companyId}:`, webhookError.message);
+          await storage.updateCompany(companyId, {
+            metadata: {
+              ...((company.metadata as object) || {}),
+              researchStatus: 'error',
+              researchError: webhookError.message,
+            }
+          });
+        }
+      })();
+
+      res.json({ message: "Research triggered", companyId, status: "pending" });
+    } catch (error: any) {
+      console.error("Error triggering company research:", error);
+      res.status(500).json({ message: error.message || "Failed to trigger research" });
+    }
+  });
+
+  // Get company research results
+  app.get('/api/admin/companies/:id/research', requireSuperadmin, async (req, res) => {
+    try {
+      const companyId = parseInt(req.params.id);
+      const company = await storage.getCompany(companyId);
+
+      if (!company) {
+        return res.status(404).json({ message: "Company not found" });
+      }
+
+      const metadata = (company.metadata as any) || {};
+      res.json({
+        companyId,
+        companyName: company.name,
+        status: metadata.researchStatus || 'not_started',
+        triggeredAt: metadata.researchTriggeredAt,
+        completedAt: metadata.researchCompletedAt,
+        error: metadata.researchError,
+        data: metadata.researchData,
+        counts: {
+          competitors: metadata.competitorCount || 0,
+          idealCustomers: metadata.idealCustomerCount || 0,
+          partners: metadata.partnerCount || 0,
+        }
+      });
+    } catch (error: any) {
+      console.error("Error fetching company research:", error);
+      res.status(500).json({ message: error.message || "Failed to fetch research" });
+    }
+  });
+
   // Delete a company
   app.delete('/api/admin/companies/:id', requireSuperadmin, async (req, res) => {
     try {
@@ -1724,6 +2648,79 @@ Respond with JSON only:
     } catch (error) {
       console.error("Error deleting company:", error);
       res.status(500).json({ message: "Failed to delete company" });
+    }
+  });
+
+  // Callback endpoint for n8n to send company research results (public - no auth)
+  app.post('/api/companies/webhook/research-results', async (req, res) => {
+    try {
+      console.log(`[Company Research Webhook] Received callback:`, JSON.stringify(req.body).slice(0, 1000));
+
+      const { company_id, results, competitors, ideal_customers, partners, error } = req.body;
+
+      if (!company_id) {
+        return res.status(400).json({ message: "Missing company_id" });
+      }
+
+      const companyId = typeof company_id === 'string' ? parseInt(company_id) : company_id;
+      if (isNaN(companyId)) {
+        return res.status(400).json({ message: "Invalid company_id format" });
+      }
+
+      const company = await storage.getCompany(companyId);
+      if (!company) {
+        return res.status(404).json({ message: "Company not found" });
+      }
+
+      if (error) {
+        console.error(`[Company Research Webhook] Research failed for company ${companyId}:`, error);
+        // Store error in company metadata
+        await storage.updateCompany(companyId, {
+          metadata: {
+            ...((company.metadata as object) || {}),
+            researchStatus: 'error',
+            researchError: error,
+            researchCompletedAt: new Date().toISOString(),
+          }
+        });
+        return res.json({ success: false, company_id: companyId, error });
+      }
+
+      // Combine all results into structured format
+      const researchData = {
+        competitors: competitors || results?.competitors || [],
+        idealCustomers: ideal_customers || results?.ideal_customers || [],
+        partners: partners || results?.partners || [],
+        rawResults: results,
+      };
+
+      // Store results in company metadata
+      await storage.updateCompany(companyId, {
+        metadata: {
+          ...((company.metadata as object) || {}),
+          researchStatus: 'completed',
+          researchData,
+          researchCompletedAt: new Date().toISOString(),
+          competitorCount: researchData.competitors.length,
+          idealCustomerCount: researchData.idealCustomers.length,
+          partnerCount: researchData.partners.length,
+        }
+      });
+
+      console.log(`[Company Research Webhook] Research completed for company ${companyId}: ${researchData.competitors.length} competitors, ${researchData.idealCustomers.length} customers, ${researchData.partners.length} partners`);
+
+      res.json({
+        success: true,
+        company_id: companyId,
+        counts: {
+          competitors: researchData.competitors.length,
+          idealCustomers: researchData.idealCustomers.length,
+          partners: researchData.partners.length,
+        }
+      });
+    } catch (error: any) {
+      console.error("[Company Research Webhook] Error processing callback:", error.message);
+      res.status(500).json({ message: error.message || "Failed to process webhook callback" });
     }
   });
 
@@ -2503,12 +3500,45 @@ Analyze this video's relevance to the user's question.`
     }
   });
   
-  // Create client business
+  // Create client business - auto-triggers local business research
   app.post('/api/leads/clients', isAuthenticated, async (req: any, res) => {
     const userId = getUserId(req);
     if (!userId) return res.status(401).json({ message: "Unauthorized" });
     try {
+      // Check for duplicate business (same name for same user)
+      const existingClients = await storage.getClientBusinesses(userId);
+      const duplicate = existingClients.find(c =>
+        c.name.toLowerCase().trim() === req.body.name?.toLowerCase()?.trim()
+      );
+      if (duplicate) {
+        return res.status(409).json({
+          message: `A business named "${req.body.name}" already exists`,
+          existingId: duplicate.id
+        });
+      }
+
       const client = await storage.createClientBusiness({ ...req.body, userId });
+
+      // Auto-trigger local business research if location data is available
+      const geo = client.zipCode || client.city || client.address;
+      if (geo && client.keyword) {
+        // Fire and forget - don't block the response
+        (async () => {
+          try {
+            const { executeLeadSearch } = await import("./schedulers/leadsScheduler");
+            // Search for all types: competitors, ideal customers (leads), and partners
+            const searchTypes: ("competitor" | "ideal_customer" | "partner")[] = ["competitor", "ideal_customer", "partner"];
+            const result = await executeLeadSearch(client.id, userId, searchTypes, false, 'auto');
+            console.log(`[Leads] Auto-triggered research for new client ${client.id}: searchId=${result.searchId}, status=${result.status}`);
+          } catch (researchError: any) {
+            console.error(`[Leads] Failed to auto-trigger research for client ${client.id}:`, researchError.message);
+            // Don't fail the client creation if research trigger fails
+          }
+        })();
+      } else {
+        console.log(`[Leads] Skipping auto-research for client ${client.id}: missing location or keyword`);
+      }
+
       res.json(client);
     } catch (error: any) {
       console.error("Error creating client business:", error);
@@ -2552,7 +3582,9 @@ Analyze this video's relevance to the user's question.`
     }
   });
   
-  // Generate SWOT analysis for a client using DeepSeek R1
+  // Generate SWOT analysis for a client
+  // First time: generates BOTH local and national analyses
+  // Regenerate: only regenerates local (national is static industry data)
   app.post('/api/leads/clients/:id/swot', isAuthenticated, async (req: any, res) => {
     const userId = getUserId(req);
     if (!userId) return res.status(401).json({ message: "Unauthorized" });
@@ -2563,94 +3595,135 @@ Analyze this video's relevance to the user's question.`
         return res.status(404).json({ message: "Client business not found" });
       }
 
-      // Get existing leads data for context
-      const searches = await storage.getLeadSearchesByClient(clientId);
-      const leadsData = searches.flatMap(s => (s.results as any[]) || []).slice(0, 20);
+      // Get local businesses data (from Google Places via n8n)
+      const localBusinesses = await storage.getLocalBusinessesByClient(clientId);
+      const competitors = localBusinesses.filter(b => b.businessType === "competitor");
+      const partners = localBusinesses.filter(b => b.businessType === "partner");
+      const leads = localBusinesses.filter(b => b.businessType === "lead");
 
-      // Create pending analysis
-      const analysis = await storage.createLeadsSwotAnalysis({
-        clientBusinessId: clientId,
-        userId,
-        status: "generating",
-        leadsAnalyzed: leadsData.length,
-      });
+      // Check if national analysis already exists (only generate once)
+      const existingAnalyses = await storage.getSwotAnalysesForClient(clientId);
+      const hasNational = existingAnalyses.some(a => (a as any).scope === "national" && a.status === "completed");
 
-      // Generate with DeepSeek R1 via OpenRouter for verified analysis
-      try {
-        console.log(`[SWOT] Generating verified analysis for ${client.name} using DeepSeek R1`);
+      const results: any[] = [];
 
-        const result = await generateVerifiedSwotAnalysis(
-          client.name,
-          client.businessType || "local business",
-          client.address,
-          client.city || undefined,
-          client.state || undefined,
-          client.keyword,
-          leadsData
-        );
+      // Helper function to generate a single SWOT analysis
+      const generateSwot = async (scope: "local" | "national") => {
+        const analysis = await storage.createSwotAnalysis({
+          clientBusinessId: clientId,
+          userId,
+          scope,
+          status: "generating",
+          leadsAnalyzed: localBusinesses.length,
+          competitorsAnalyzed: competitors.length,
+          partnersAnalyzed: partners.length,
+        } as any);
 
-        const updated = await storage.updateLeadsSwotAnalysis(analysis.id, {
-          strengths: result.strengths,
-          weaknesses: result.weaknesses,
-          opportunities: result.opportunities,
-          threats: result.threats,
-          summary: result.summary,
-          sources: result.sources,
-          verificationNotes: result.verificationNotes,
-          status: "completed",
-          modelUsed: SWOT_MODEL,
-        });
-
-        res.json(updated);
-      } catch (aiError: any) {
-        console.error(`[SWOT] DeepSeek R1 failed, falling back to GPT-4o-mini:`, aiError.message);
-
-        // Fallback to GPT-4o-mini if DeepSeek fails
         try {
-          const completion = await openaiClient.chat.completions.create({
-            model: "gpt-4o-mini",
-            messages: [
-              {
-                role: "system",
-                content: "You are a business analyst. Generate a SWOT analysis with sources and confidence levels."
-              },
-              {
-                role: "user",
-                content: `Generate a SWOT analysis for ${client.name}, a ${client.keyword} business in ${client.city || client.address}. Return JSON with: strengths, weaknesses, opportunities, threats (each item has text, source, sourceUrl, confidence), summary, sources array [{url, title, description}], and verificationNotes.`
-              }
-            ],
-            response_format: { type: "json_object" },
-          });
+          console.log(`[SWOT] Generating ${scope.toUpperCase()} analysis for ${client.name} using ${SWOT_MODEL}`);
 
-          const result = JSON.parse(completion.choices[0].message.content || "{}");
-          const updated = await storage.updateLeadsSwotAnalysis(analysis.id, {
-            strengths: result.strengths || [],
-            weaknesses: result.weaknesses || [],
-            opportunities: result.opportunities || [],
-            threats: result.threats || [],
-            summary: result.summary || "",
-            sources: result.sources || [],
-            verificationNotes: result.verificationNotes || "Generated with fallback model due to DeepSeek R1 unavailability.",
+          const result = await generateVerifiedSwotAnalysis(
+            client.name,
+            client.businessType || "local business",
+            client.address,
+            client.city || undefined,
+            client.state || undefined,
+            client.keyword,
+            localBusinesses as any[],
+            scope
+          );
+
+          const updated = await storage.updateSwotAnalysis(analysis.id, {
+            strengths: result.strengths,
+            weaknesses: result.weaknesses,
+            opportunities: result.opportunities,
+            threats: result.threats,
+            summary: result.summary,
+            sources: result.sources,
+            verificationNotes: result.verificationNotes,
             status: "completed",
-            modelUsed: "gpt-4o-mini (fallback)",
+            modelUsed: `${SWOT_MODEL} (${scope})`,
           });
 
-          res.json(updated);
-        } catch (fallbackError: any) {
-          await storage.updateLeadsSwotAnalysis(analysis.id, {
+          return updated;
+        } catch (aiError: any) {
+          console.error(`[SWOT] ${scope} analysis failed:`, aiError.message);
+          await storage.updateSwotAnalysis(analysis.id, {
             status: "error",
-            errorMessage: fallbackError.message,
+            errorMessage: aiError.message,
           });
-          throw fallbackError;
+          throw aiError;
         }
+      };
+
+      // First time: generate both local AND national
+      if (!hasNational) {
+        console.log(`[SWOT] First run for ${client.name} - generating both LOCAL and NATIONAL analyses`);
+
+        // Run both in parallel
+        const [localResult, nationalResult] = await Promise.all([
+          generateSwot("local"),
+          generateSwot("national"),
+        ]);
+
+        results.push(localResult, nationalResult);
+      } else {
+        // Regenerate: only local (national stays the same)
+        console.log(`[SWOT] Regenerating LOCAL analysis for ${client.name} (national already exists)`);
+        const localResult = await generateSwot("local");
+        results.push(localResult);
       }
+
+      // Return all generated analyses
+      res.json(results.length === 1 ? results[0] : results);
     } catch (error: any) {
       console.error("Error generating SWOT analysis:", error);
       res.status(500).json({ message: error.message || "Failed to generate SWOT analysis" });
     }
   });
 
-  // Export SWOT analysis as PDF
+  // Export combined SWOT analysis as PDF (both local + national + local businesses)
+  app.get('/api/leads/clients/:id/swot/pdf', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+    try {
+      const clientId = parseInt(req.params.id);
+
+      const client = await storage.getClientBusiness(clientId);
+      if (!client || client.userId !== userId) {
+        return res.status(404).json({ message: "Client business not found" });
+      }
+
+      // Get all analyses and local businesses
+      const analyses = await storage.getSwotAnalysesForClient(clientId);
+      const localBusinesses = await storage.getLocalBusinessesByClient(clientId);
+
+      // Find local and national analyses
+      const localAnalysis = analyses.find(a => (a as any).scope === "local" && a.status === "completed");
+      const nationalAnalysis = analyses.find(a => (a as any).scope === "national" && a.status === "completed");
+
+      // Fallback for legacy analyses without scope
+      const legacyAnalysis = !localAnalysis && !nationalAnalysis ? analyses.find(a => a.status === "completed") : null;
+
+      const { generateCombinedSwotReportHtml } = await import("./services/pdfGenerator");
+      const html = generateCombinedSwotReportHtml(
+        (localAnalysis || legacyAnalysis) as any,
+        nationalAnalysis as any,
+        client as any,
+        localBusinesses as any[]
+      );
+
+      res.setHeader('Content-Type', 'text/html');
+      res.setHeader('Content-Disposition', `inline; filename="SWOT-Report-${client.name.replace(/[^a-z0-9]/gi, '-')}.html"`);
+      res.send(html);
+    } catch (error: any) {
+      console.error("Error generating combined SWOT PDF:", error);
+      res.status(500).json({ message: error.message || "Failed to generate PDF" });
+    }
+  });
+
+  // Export single SWOT analysis as PDF (legacy)
   app.get('/api/leads/clients/:id/swot/:swotId/pdf', isAuthenticated, async (req: any, res) => {
     const userId = getUserId(req);
     if (!userId) return res.status(401).json({ message: "Unauthorized" });
@@ -2664,7 +3737,7 @@ Analyze this video's relevance to the user's question.`
         return res.status(404).json({ message: "Client business not found" });
       }
 
-      const analyses = await storage.getLeadsSwotAnalysesByClient(clientId);
+      const analyses = await storage.getSwotAnalysesForClient(clientId);
       const analysis = analyses.find(a => a.id === swotId);
 
       if (!analysis) {
@@ -2692,13 +3765,12 @@ Analyze this video's relevance to the user's question.`
     });
   });
 
-  // Get lead searches for a client
-  app.get('/api/leads/clients/:id/searches', isAuthenticated, async (req: any, res) => {
+  // Get local businesses for a client (competitors, partners, leads)
+  app.get('/api/leads/clients/:id/businesses', isAuthenticated, async (req: any, res) => {
     const userId = getUserId(req);
     if (!userId) return res.status(401).json({ message: "Unauthorized" });
     const clientId = parseInt(req.params.id);
     try {
-      
       const client = await storage.getClientBusiness(clientId);
       if (!client) {
         return res.status(404).json({ message: "Client business not found" });
@@ -2706,9 +3778,128 @@ Analyze this video's relevance to the user's question.`
       if (client.userId !== userId) {
         return res.status(403).json({ message: "Access denied" });
       }
-      
-      const searches = await storage.getLeadSearches(clientId);
-      res.json(searches);
+
+      const localBusinesses = await storage.getLocalBusinessesByClient(clientId);
+      const competitors = localBusinesses.filter(b => b.businessType === "competitor");
+      const partners = localBusinesses.filter(b => b.businessType === "partner");
+      const leads = localBusinesses.filter(b => b.businessType === "lead");
+
+      res.json({
+        total: localBusinesses.length,
+        competitors: competitors.length,
+        partners: partners.length,
+        leads: leads.length,
+        businesses: localBusinesses
+      });
+    } catch (error: any) {
+      console.error("[Leads] Error fetching local businesses:", error.message);
+      res.status(500).json({ message: "Failed to fetch local businesses" });
+    }
+  });
+
+  // Get a single local business by clientId and businessId (secure compound key route)
+  app.get('/api/local-businesses/:clientId/:businessId', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const clientId = parseInt(req.params.clientId);
+      const businessId = parseInt(req.params.businessId);
+
+      // First verify the client business ownership
+      const client = await storage.getClientBusiness(clientId);
+      if (!client) {
+        return res.status(404).json({ message: "Client business not found" });
+      }
+      const userRole = (req as any).session?.role;
+      if (userRole !== 'superadmin' && client.userId !== userId) {
+        return res.status(403).json({ message: "Access denied" });
+      }
+
+      // Then get the local business and verify it belongs to this client
+      const business = await storage.getLocalBusiness(businessId);
+      if (!business) {
+        return res.status(404).json({ message: "Local business not found" });
+      }
+      if (business.clientBusinessId !== clientId) {
+        return res.status(403).json({ message: "Business does not belong to this client" });
+      }
+
+      res.json(business);
+    } catch (error: any) {
+      console.error("Error fetching local business:", error);
+      res.status(500).json({ message: error.message || "Failed to fetch local business" });
+    }
+  });
+
+  // Get lead searches for a client (includes local business counts)
+  app.get('/api/leads/clients/:id/searches', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    const clientId = parseInt(req.params.id);
+    try {
+      const client = await storage.getClientBusiness(clientId);
+      if (!client) {
+        return res.status(404).json({ message: "Client business not found" });
+      }
+      if (client.userId !== userId) {
+        return res.status(403).json({ message: "Access denied" });
+      }
+
+      const searches = await storage.getSearchHistoryForClient(clientId);
+
+      // Get local businesses to show actual discovered businesses
+      const localBusinesses = await storage.getLocalBusinessesByClient(clientId);
+      const localBusinessCounts = {
+        total: localBusinesses.length,
+        competitors: localBusinesses.filter(b => b.businessType === "competitor").length,
+        partners: localBusinesses.filter(b => b.businessType === "partner").length,
+        leads: localBusinesses.filter(b => b.businessType === "lead").length,
+      };
+
+      // Map local businesses with IDs for detail page links
+      const localBusinessResults = localBusinesses.map(b => ({
+        id: b.id,
+        title: b.name,
+        placeId: b.placeId,
+        address: b.address,
+        city: b.city,
+        state: b.state,
+        phone: b.phone,
+        website: b.website,
+        email: b.email,
+        rating: b.rating,
+        reviews: b.reviewCount,
+        businessType: b.businessType,
+        industry: b.industryLabel,
+      }));
+
+      // Always prefer local_businesses data (has IDs for detail links) over search history results
+      const enhancedSearches = searches.map(search => ({
+        ...search,
+        results: localBusinesses.length > 0 ? localBusinessResults : (search.results || []),
+        totalFound: localBusinesses.length > 0 ? localBusinesses.length : (search.totalFound || 0),
+        localBusinessCounts,
+      }));
+
+      // If no search history but we have local businesses, create a synthetic search record
+      if (searches.length === 0 && localBusinesses.length > 0) {
+        const client = await storage.getClientBusiness(clientId);
+        res.json([{
+          id: 0,
+          clientBusinessId: clientId,
+          userId: userId,
+          keyword: client?.keyword || '',
+          geo: client?.zipCode || client?.city || client?.address || '',
+          status: "completed",
+          results: localBusinessResults,
+          totalFound: localBusinesses.length,
+          localBusinessCounts,
+          createdAt: localBusinesses[0]?.createdAt || new Date(),
+        }]);
+        return;
+      }
+
+      res.json(enhancedSearches);
     } catch (error: any) {
       console.error("[Leads] Error fetching searches:", error.message);
       res.status(500).json({ message: "Failed to fetch lead searches" });
@@ -2784,14 +3975,14 @@ Analyze this video's relevance to the user's question.`
       const { mapN8nResults } = await import("./schedulers/leadsScheduler");
       
       if (error) {
-        await storage.updateLeadSearch(searchIdNum, {
+        await storage.updateSearchHistory(searchIdNum, {
           status: "error",
           errorMessage: error,
         } as any);
         console.log(`[Leads Webhook] Search ${searchIdNum} marked as error: ${error}`);
       } else if (results && Array.isArray(results)) {
         const mappedResults = mapN8nResults(results);
-        await storage.updateLeadSearch(searchIdNum, {
+        await storage.updateSearchHistory(searchIdNum, {
           status: "completed",
           results: mappedResults,
           totalFound: mappedResults.length,
@@ -2977,17 +4168,20 @@ async function processVideo(videoId: number, publicUrl: string) {
         });
 
         const { text, srt } = response.data || {};
-        const transcript = srt || text;
-        
-        if (!transcript) {
+        const rawTranscript = srt || text;
+
+        if (!rawTranscript) {
             throw new Error("No transcript returned from API");
         }
+
+        // Strip milliseconds from SRT timecodes (00:01:23,456 --> 00:01:23)
+        const transcript = stripMillisecondsFromSrt(rawTranscript);
 
         await storage.updateVideo(videoId, {
             status: "ready_to_edit",
             transcript: transcript,
         });
-        
+
         await generateMetadata(videoId, transcript);
 
     } catch (error) {
@@ -3355,6 +4549,193 @@ async function trimVideo(inputPath: string, outputPath: string, startMs: number,
 
   console.log(`[ffmpeg] Trimming video: ${cmd}`);
   await execAsync(cmd);
+}
+
+// Helper to trigger retranscription after cut operations (runs in background)
+async function triggerRetranscription(videoId: number, storagePath: string): Promise<void> {
+  const publicBaseUrl = process.env.PUBLIC_BASE_URL || 'https://test.askstephen.ai';
+  const filename = path.basename(storagePath);
+  const publicUrl = `${publicBaseUrl}/uploads/${filename}`;
+
+  console.log(`[AutoRetranscribe] Video ${videoId}: starting automatic retranscription`);
+  console.log(`[AutoRetranscribe] Video ${videoId}: public URL = ${publicUrl}`);
+
+  // Mark as transcribing
+  await storage.updateVideo(videoId, { status: "transcribing" });
+
+  try {
+    const params = new URLSearchParams();
+    params.append('video_url', publicUrl);
+    params.append('language_code', 'en');
+
+    const response = await axios.post('http://72.60.225.136:8001/transcribe', params, {
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      timeout: 300000 // 5 minutes
+    });
+
+    const { text, srt } = response.data || {};
+    const rawTranscript = srt || text;
+
+    if (!rawTranscript) {
+      throw new Error("No transcript returned from API");
+    }
+
+    // Strip milliseconds from SRT timecodes (00:01:23,456 --> 00:01:23)
+    const transcript = stripMillisecondsFromSrt(rawTranscript);
+
+    await storage.updateVideo(videoId, {
+      status: "ready_to_edit",
+      transcript: transcript,
+    });
+
+    console.log(`[AutoRetranscribe] Video ${videoId}: transcription complete, ${transcript.length} chars`);
+
+    // Regenerate metadata with new transcript
+    generateMetadata(videoId, transcript).catch(err => {
+      console.error(`[AutoRetranscribe] Video ${videoId}: metadata generation failed:`, err.message);
+    });
+
+    // Auto-run confidentiality check after retranscription
+    runAutoConfidentialityCheck(videoId, transcript).catch(err => {
+      console.error(`[AutoRetranscribe] Video ${videoId}: confidentiality check failed:`, err.message);
+    });
+
+  } catch (err: any) {
+    console.error(`[AutoRetranscribe] Video ${videoId}: failed:`, err.message);
+    await storage.updateVideo(videoId, {
+      status: "ready_to_edit", // Don't mark as failed, just keep old transcript
+      errorMessage: `Auto-retranscription failed: ${err.message}`,
+    });
+  }
+}
+
+// Helper to run confidentiality check automatically after retranscription
+async function runAutoConfidentialityCheck(videoId: number, transcript: string): Promise<void> {
+  console.log(`[AutoConfidentialityCheck] Video ${videoId}: starting automatic check`);
+
+  // Get the video to find the owner's userId
+  const video = await storage.getVideo(videoId);
+  if (!video) {
+    console.error(`[AutoConfidentialityCheck] Video ${videoId}: not found`);
+    return;
+  }
+
+  const confidentialityModel = process.env.OPENROUTER_CONFIDENTIALITY_MODEL || "meta-llama/llama-3.3-70b-instruct";
+
+  // Create the check record (use video owner as triggeredBy)
+  const check = await storage.createConfidentialityCheck({
+    videoId,
+    status: "running",
+    triggeredBy: video.userId,
+    modelUsed: confidentialityModel
+  });
+
+  // Update video status
+  await storage.updateVideo(videoId, {
+    confidentialityStatus: "checking",
+    lastConfidentialityCheckId: check.id
+  });
+
+  // AI analysis prompt
+  const prompt = `You are a compliance auditor reviewing video transcripts before public publishing. Analyze this transcript and identify any content that may be confidential, proprietary, or sensitive.
+
+Flag content that contains:
+1. **Proprietary Information**: Trade secrets, proprietary processes, internal strategies, competitive advantages
+2. **Financial Information**: Revenue numbers, profit margins, budget details, salary information, stock/investment details
+3. **Personal/Health Information (PII/PHI)**: Names of private individuals (not public figures), addresses, phone numbers, medical conditions, personal situations
+4. **Company Secrets**: Internal company names (especially clients/partners), undisclosed business relationships, internal project codenames, confidential agreements
+
+SEVERITY GUIDELINES (be precise):
+- **high**: Specific names, numbers, or identifiable details are mentioned
+- **medium**: Topic is discussed but details are vague
+- **low**: General discussion that could apply to any company
+
+For each flagged segment, provide:
+- startTime: Start time in HH:MM:SS format
+- endTime: End time in HH:MM:SS format
+- category: One of "proprietary", "financial", "personal_health", "company_secret", "other"
+- severity: "low", "medium", or "high"
+- reason: Brief explanation
+- confidence: 0.0-1.0 confidence score
+
+If the transcript appears safe for public publishing, return an empty segments array.
+
+TRANSCRIPT:
+${transcript.substring(0, 20000)}
+
+Respond with JSON only:
+{
+  "status": "clear" or "flagged",
+  "summary": "Brief overall assessment",
+  "segments": [
+    {
+      "startTime": "HH:MM:SS",
+      "endTime": "HH:MM:SS",
+      "category": "category_name",
+      "severity": "low|medium|high",
+      "reason": "explanation",
+      "confidence": 0.0-1.0
+    }
+  ]
+}`;
+
+  try {
+    const response = await openrouter.chat.completions.create({
+      model: confidentialityModel,
+      messages: [{ role: "user", content: prompt }],
+      max_tokens: 3000,
+    });
+
+    const rawContent = response.choices[0]?.message?.content || "{}";
+    const jsonMatch = rawContent.match(/\{[\s\S]*\}/);
+    const content = jsonMatch ? jsonMatch[0] : "{}";
+    const parsed = JSON.parse(content);
+
+    // Count severities and add IDs to segments
+    const rawSegments = parsed.segments || [];
+    const segments = rawSegments.map((s: any, idx: number) => ({
+      ...s,
+      id: `seg_${check.id}_${idx}`,
+      resolutionStatus: "pending"
+    }));
+
+    const highCount = segments.filter((s: any) => s.severity === 'high').length;
+    const mediumCount = segments.filter((s: any) => s.severity === 'medium').length;
+    const lowCount = segments.filter((s: any) => s.severity === 'low').length;
+
+    // Update the check record
+    await storage.updateConfidentialityCheck(check.id, {
+      status: "completed",
+      overallStatus: segments.length > 0 ? "flagged" : "clear",
+      segments,
+      summary: parsed.summary || null,
+      highCount,
+      mediumCount,
+      lowCount,
+    });
+
+    // Update video status
+    await storage.updateVideo(videoId, {
+      confidentialityStatus: segments.length > 0 ? "flagged" : "clear"
+    });
+
+    console.log(`[AutoConfidentialityCheck] Video ${videoId}: completed, ${segments.length} segments flagged (${highCount} high, ${mediumCount} medium, ${lowCount} low)`);
+
+  } catch (err: any) {
+    console.error(`[AutoConfidentialityCheck] Video ${videoId}: failed:`, err.message);
+    await storage.updateConfidentialityCheck(check.id, {
+      status: "error",
+      errorMessage: err.message || "Auto confidentiality check failed"
+    });
+    await storage.updateVideo(videoId, { confidentialityStatus: "error" });
+  }
+}
+
+// Strip milliseconds from SRT timecodes (00:01:23,456 --> 00:01:23)
+function stripMillisecondsFromSrt(srt: string): string {
+  // Match SRT timecode format: 00:01:23,456 or 00:01:23.456
+  // Replace with just 00:01:23
+  return srt.replace(/(\d{2}:\d{2}:\d{2})[,.](\d{3})/g, '$1');
 }
 
 // Parse time string (HH:MM:SS or MM:SS) to milliseconds

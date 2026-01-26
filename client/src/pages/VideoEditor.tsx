@@ -13,15 +13,22 @@ import {
   useSaveTrimTimes,
   useSuggestClips,
   useCreateClip,
+  useApplyTrim,
+  useApplyCut,
+  useVideoOperations,
+  useUndoOperation,
+  useRetranscribe,
   type ClipSuggestion
 } from "@/hooks/use-videos";
+import { useProcessing } from "@/components/ProcessingOverlay";
+import { useCutProgress } from "@/components/CutProgressToast";
 import { useAuth } from "@/hooks/use-auth";
 import { StatusBadge } from "@/components/StatusBadge";
 import { useToast } from "@/hooks/use-toast";
 import {
   Loader2, Wand2, Youtube, Save, ArrowLeft, Image as ImageIcon,
   Lock, Globe, EyeOff, CheckCircle2, RefreshCw, Scissors, Sparkles, Clock,
-  Shield, AlertTriangle, Film, Play, ExternalLink
+  Shield, AlertTriangle, Film, Play, ExternalLink, Undo2, History, Languages
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
@@ -39,7 +46,10 @@ function SegmentCard({
   isIgnored,
   isPending,
   onUpdate,
-  isUpdating
+  isUpdating,
+  onApplyCutNow,
+  isApplyingCut,
+  cutInProgress
 }: {
   segment: any;
   idx: number;
@@ -48,6 +58,9 @@ function SegmentCard({
   isPending: boolean;
   onUpdate: (segmentId: string, data: { resolutionStatus?: string; resolutionNote?: string; startTime?: string; endTime?: string }) => void;
   isUpdating: boolean;
+  onApplyCutNow?: (segmentId: string, startTime: string, endTime: string) => void;
+  isApplyingCut?: boolean;
+  cutInProgress?: boolean;
 }) {
   const [editStartTime, setEditStartTime] = useState(seg.startTime || "");
   const [editEndTime, setEditEndTime] = useState(seg.endTime || "");
@@ -130,63 +143,97 @@ function SegmentCard({
       </div>
 
       {/* Row 3: Reason/description */}
-      <p className="text-slate-700 mt-2">{seg.reason}</p>
+      <p className={cn("mt-2", isResolved ? "text-slate-400 line-through" : "text-slate-700")}>{seg.reason}</p>
 
-      {/* Row 4: Action buttons - always visible, user can change their mind */}
-      <div className="flex items-center gap-2 mt-3 pt-3 border-t border-slate-200">
-        <Button
-          size="sm"
-          variant={isResolved ? "default" : "destructive"}
-          className={cn(isResolved && "bg-green-600 hover:bg-green-700")}
-          onClick={() => onUpdate(seg.id, {
-            resolutionStatus: "resolved",
-            resolutionNote: `Cut segment ${editStartTime}-${editEndTime}`,
-            startTime: editStartTime,
-            endTime: editEndTime
-          })}
-          disabled={isUpdating || isResolved}
-          data-testid={`button-cut-segment-${idx}`}
-        >
-          {isResolved ? (
-            <>
-              <CheckCircle2 className="w-3 h-3 mr-1" />
-              Will Cut
-            </>
-          ) : (
-            <>
-              <Scissors className="w-3 h-3 mr-1" />
-              Cut This
-            </>
-          )}
-        </Button>
-        <Button
-          size="sm"
-          variant={isIgnored ? "default" : "outline"}
-          className={cn(isIgnored && "bg-slate-600 hover:bg-slate-700 text-white")}
-          onClick={() => onUpdate(seg.id, {
-            resolutionStatus: "ignored",
-            resolutionNote: "Reviewed and marked safe to publish"
-          })}
-          disabled={isUpdating || isIgnored}
-          data-testid={`button-ignore-segment-${idx}`}
-        >
-          {isIgnored ? "✓ Ignored" : "Ignore"}
-        </Button>
-        {(isResolved || isIgnored) && (
+      {/* Resolved banner */}
+      {isResolved && (
+        <div className="flex items-center gap-2 mt-3 p-2 bg-green-100 border border-green-300 rounded-lg">
+          <CheckCircle2 className="w-4 h-4 text-green-600" />
+          <span className="text-sm font-medium text-green-700">Segment cut - issue resolved</span>
           <Button
             size="sm"
             variant="ghost"
-            className="h-7 text-xs text-slate-500"
+            className="ml-auto h-6 text-xs text-slate-500"
             onClick={() => onUpdate(seg.id, {
               resolutionStatus: "pending",
               resolutionNote: ""
             })}
             disabled={isUpdating}
           >
-            Reset
+            Undo
           </Button>
-        )}
-      </div>
+        </div>
+      )}
+
+      {/* Ignored banner */}
+      {isIgnored && (
+        <div className="flex items-center gap-2 mt-3 p-2 bg-slate-100 border border-slate-300 rounded-lg">
+          <span className="text-sm font-medium text-slate-600">Marked safe to publish</span>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="ml-auto h-6 text-xs text-slate-500"
+            onClick={() => onUpdate(seg.id, {
+              resolutionStatus: "pending",
+              resolutionNote: ""
+            })}
+            disabled={isUpdating}
+          >
+            Undo
+          </Button>
+        </div>
+      )}
+
+      {/* Row 4: Action buttons - only show if pending */}
+      {isPending && (
+        <div className="flex items-center gap-2 mt-3 pt-3 border-t border-slate-200 flex-wrap">
+          {/* Cut Now - applies immediately */}
+          {onApplyCutNow && (
+            <Button
+              size="sm"
+              className="bg-red-600 hover:bg-red-700 text-white font-bold"
+              onClick={() => onApplyCutNow(seg.id, editStartTime, editEndTime)}
+              disabled={isApplyingCut || cutInProgress}
+              title={cutInProgress ? "Another cut is in progress" : undefined}
+              data-testid={`button-cut-now-${idx}`}
+            >
+              {isApplyingCut ? (
+                <Loader2 className="w-3 h-3 mr-1 animate-spin" />
+              ) : (
+                <Scissors className="w-3 h-3 mr-1" />
+              )}
+              Cut Now
+            </Button>
+          )}
+          {/* Mark for later */}
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => onUpdate(seg.id, {
+              resolutionStatus: "resolved",
+              resolutionNote: `Cut segment ${editStartTime}-${editEndTime}`,
+              startTime: editStartTime,
+              endTime: editEndTime
+            })}
+            disabled={isUpdating}
+            data-testid={`button-cut-segment-${idx}`}
+          >
+            Mark for Later
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => onUpdate(seg.id, {
+              resolutionStatus: "ignored",
+              resolutionNote: "Reviewed and marked safe to publish"
+            })}
+            disabled={isUpdating}
+            data-testid={`button-ignore-segment-${idx}`}
+          >
+            Ignore
+          </Button>
+        </div>
+      )}
     </div>
   );
 }
@@ -197,6 +244,8 @@ export default function VideoEditor() {
   const [, setLocation] = useLocation();
   const { toast } = useToast();
   const { user, isLoading: authLoading } = useAuth();
+  const processing = useProcessing();
+  const cutProgress = useCutProgress();
 
   const { data: video, isLoading, refetch } = useVideo(id);
   
@@ -228,6 +277,11 @@ export default function VideoEditor() {
   const suggestClipsMutation = useSuggestClips();
   const createClipMutation = useCreateClip();
   const saveTrimMutation = useSaveTrimTimes();
+  const applyTrimMutation = useApplyTrim();
+  const applyCutMutation = useApplyCut();
+  const undoMutation = useUndoOperation();
+  const retranscribeMutation = useRetranscribe();
+  const { data: operations } = useVideoOperations(id);
   const queryClient = useQueryClient();
   
   // Confidentiality check
@@ -333,6 +387,7 @@ export default function VideoEditor() {
   // Fetch user's publish permissions and channels
   const { data: publishInfo, isLoading: publishInfoLoading } = usePublishInfo();
   const [selectedChannelId, setSelectedChannelId] = useState<string>("");
+  const [videoKey, setVideoKey] = useState(Date.now()); // For forcing video player reload after cuts
   
   // Auto-select first channel or default channel when loaded
   useEffect(() => {
@@ -467,15 +522,23 @@ export default function VideoEditor() {
               <div className="flex items-center gap-2">
                 <Button
                   variant="outline"
+                  onClick={() => setLocation(`/videos/${id}/captions`)}
+                  data-testid="button-captions"
+                >
+                  <Languages className="w-4 h-4 mr-2" />
+                  Captions
+                </Button>
+                <Button
+                  variant="outline"
                   onClick={() => setLocation(`/videos/${id}/clips`)}
                   data-testid="button-clip-studio"
                 >
                   <Scissors className="w-4 h-4 mr-2" />
                   Clip Studio
                 </Button>
-                <a 
-                  href={video.youtubeUrl} 
-                  target="_blank" 
+                <a
+                  href={video.youtubeUrl}
+                  target="_blank"
                   rel="noreferrer"
                   className="flex items-center gap-2 bg-red-600 hover:bg-red-700 text-white px-5 py-2 rounded-lg text-sm font-bold shadow-sm transition-all"
                   data-testid="link-youtube"
@@ -524,6 +587,14 @@ export default function VideoEditor() {
               </div>
             ) : publishInfo?.canPublish ? (
               <div className="flex items-center gap-2">
+                <Button
+                  variant="outline"
+                  onClick={() => setLocation(`/videos/${id}/captions`)}
+                  data-testid="button-captions-prepublish"
+                >
+                  <Languages className="w-4 h-4 mr-2" />
+                  Captions
+                </Button>
                 {publishInfo.showChannelSelector && publishInfo.channels.length > 0 && (
                   <select
                     value={selectedChannelId}
@@ -543,9 +614,19 @@ export default function VideoEditor() {
                   </span>
                 )}
                 <button
-                  onClick={() => publishMutation.mutate({ id, channelId: selectedChannelId || undefined }, {
-                    onSuccess: () => toast({ title: "Publishing started", description: "Your video is being sent to YouTube." })
-                  })}
+                  onClick={() => {
+                    processing.startProcessing('publish', video.title || 'Untitled Video');
+                    publishMutation.mutate({ id, channelId: selectedChannelId || undefined }, {
+                      onSuccess: () => {
+                        processing.complete(true, "Video published to YouTube!");
+                        toast({ title: "Publishing complete", description: "Your video is now on YouTube." });
+                      },
+                      onError: (err: any) => {
+                        processing.complete(false, err.message || "Publish failed");
+                        toast({ variant: "destructive", title: "Publish failed", description: err.message });
+                      }
+                    });
+                  }}
                   disabled={video.status !== 'ready_to_edit' || publishMutation.isPending || !selectedChannelId}
                   title={!selectedChannelId ? "No channel assigned - ask superadmin" : undefined}
                   className="flex items-center gap-2 bg-primary hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed text-white px-5 py-2 rounded-lg text-sm font-bold shadow-md shadow-primary/20 transition-all"
@@ -572,12 +653,13 @@ export default function VideoEditor() {
             <div className="aspect-video bg-slate-900 rounded-xl overflow-hidden">
               {video.storagePath ? (
                 <video
+                  key={videoKey}
                   className="w-full h-full"
                   controls
                   preload="metadata"
                   poster={video.thumbnailUrl || undefined}
                 >
-                  <source src={`/uploads/${video.storagePath.split('/').pop()}`} type="video/mp4" />
+                  <source src={`/uploads/${video.storagePath.split('/').pop()}?v=${videoKey}`} type="video/mp4" />
                   Your browser does not support the video tag.
                 </video>
               ) : (
@@ -589,38 +671,64 @@ export default function VideoEditor() {
                 </div>
               )}
             </div>
-            {video.originalFilename && (
-              <p className="text-xs text-slate-500 mt-2 truncate" title={video.originalFilename}>
-                File: {video.originalFilename}
-              </p>
-            )}
+            <div className="flex items-center justify-between mt-2">
+              {video.originalFilename && (
+                <p className="text-xs text-slate-500 truncate" title={video.originalFilename}>
+                  File: {video.originalFilename}
+                </p>
+              )}
+              <button
+                onClick={() => setVideoKey(Date.now())}
+                className="flex items-center gap-1 text-xs text-slate-500 hover:text-slate-700 px-2 py-1 rounded hover:bg-slate-100"
+                title="Reload video after cuts"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Refresh Video
+              </button>
+            </div>
 
             {/* Title with Options - Under Video Player */}
             <div className="mt-4">
               <label className="block text-sm font-semibold text-slate-700 mb-2">Title</label>
-              <input
+              <textarea
                 value={formData.title}
                 onChange={(e) => setFormData(p => ({ ...p, title: e.target.value }))}
-                className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:border-primary focus:ring-4 focus:ring-primary/10 outline-none transition-all font-medium text-lg"
+                rows={2}
+                className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:border-primary focus:ring-4 focus:ring-primary/10 outline-none transition-all font-medium text-lg resize-none"
                 placeholder="Type a custom title..."
               />
-              {/* AI Title Options - Clickable Cards */}
-              {video?.titleOptions && Array.isArray(video.titleOptions) && video.titleOptions.length > 0 && (
-                <div className="mt-3 space-y-2">
-                  <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider">AI-Generated Options (click to use):</p>
-                  {(video.titleOptions as string[]).map((option, idx) => (
+
+              {/* AI-Generated Title + Thumbnail Paired Options */}
+              {video?.thumbnailOptions && Array.isArray(video.thumbnailOptions) && video.thumbnailOptions.length > 0 && (
+                <div className="mt-4 space-y-2">
+                  <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider">AI-Generated Options (click to use title + thumbnail):</p>
+                  {(video.thumbnailOptions as Array<{text: string, prompt: string, title?: string}>).map((option, idx) => (
                     <button
                       key={idx}
                       type="button"
-                      onClick={() => setFormData(p => ({ ...p, title: option }))}
+                      onClick={() => setFormData(p => ({
+                        ...p,
+                        title: option.title || option.text,
+                        thumbnailPrompt: `${option.prompt}. TEXT OVERLAY: "${option.text}"${option.title ? `. SUBTITLE: "${option.title}"` : ""}`
+                      }))}
                       className={cn(
-                        "w-full text-left px-4 py-3 rounded-lg border transition-all text-sm font-medium",
-                        formData.title === option
-                          ? "border-primary bg-primary/10 text-primary"
-                          : "border-slate-200 hover:border-primary/50 hover:bg-slate-50 text-slate-700"
+                        "w-full text-left p-3 rounded-lg border transition-all",
+                        formData.title === (option.title || option.text)
+                          ? "border-primary bg-primary/5 ring-2 ring-primary/20"
+                          : "border-slate-200 hover:border-primary/50 hover:bg-slate-50"
                       )}
                     >
-                      {option}
+                      <div className="flex items-center gap-2 mb-1">
+                        <span className="inline-block px-2 py-0.5 bg-slate-900 text-white text-xs font-bold rounded">
+                          {option.text}
+                        </span>
+                        {formData.title === (option.title || option.text) && (
+                          <span className="text-xs text-primary font-medium">✓ Selected</span>
+                        )}
+                      </div>
+                      {option.title && (
+                        <span className="block text-sm font-medium text-slate-700">→ {option.title}</span>
+                      )}
                     </button>
                   ))}
                 </div>
@@ -815,33 +923,165 @@ export default function VideoEditor() {
               </p>
             )}
             
-            <button
-              onClick={() => {
-                const startMs = timeStringToMs(trimStartTime);
-                const endMs = trimEndTime ? timeStringToMs(trimEndTime) : null;
-                
-                saveTrimMutation.mutate({ id, trimStartMs: startMs, trimEndMs: endMs }, {
-                  onSuccess: () => {
-                    toast({ title: "Trim Times Saved", description: "Video will be trimmed when published." });
-                    refetch();
-                  },
-                  onError: (err: any) => {
-                    toast({ variant: "destructive", title: "Save Failed", description: err.message });
+            <div className="flex items-center gap-3 flex-wrap">
+              <button
+                onClick={() => {
+                  const startMs = timeStringToMs(trimStartTime);
+                  const endMs = trimEndTime ? timeStringToMs(trimEndTime) : null;
+
+                  saveTrimMutation.mutate({ id, trimStartMs: startMs, trimEndMs: endMs }, {
+                    onSuccess: () => {
+                      toast({ title: "Trim Times Saved", description: "Video will be trimmed when published." });
+                      refetch();
+                    },
+                    onError: (err: any) => {
+                      toast({ variant: "destructive", title: "Save Failed", description: err.message });
+                    }
+                  });
+                }}
+                disabled={saveTrimMutation.isPending}
+                className="flex items-center gap-2 bg-slate-200 hover:bg-slate-300 text-slate-700 px-4 py-2.5 rounded-xl text-sm font-medium transition-all disabled:opacity-50"
+                data-testid="button-save-trim"
+              >
+                {saveTrimMutation.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                Save for Later
+              </button>
+
+              <button
+                onClick={() => {
+                  const startMs = timeStringToMs(trimStartTime);
+                  const endMs = trimEndTime ? timeStringToMs(trimEndTime) : undefined;
+
+                  if (!startMs && !endMs) {
+                    toast({ variant: "destructive", title: "No trim set", description: "Set start or end time first" });
+                    return;
                   }
-                });
-              }}
-              disabled={saveTrimMutation.isPending}
-              className="flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white px-4 py-2.5 rounded-xl text-sm font-medium transition-all disabled:opacity-50"
-              data-testid="button-save-trim"
-            >
-              {saveTrimMutation.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-              Save Trim Settings
-            </button>
+
+                  // Use non-blocking progress toast for trims
+                  cutProgress.start(video.title || 'Untitled Video');
+                  applyTrimMutation.mutate({ id, trimStartMs: startMs || undefined, trimEndMs: endMs }, {
+                    onSuccess: (result) => {
+                      cutProgress.complete(true, "Trim complete! Re-transcribing...");
+                      toast({ title: "Trim Complete", description: "Video updated successfully. Re-transcription started." });
+                      setTrimStartTime("00:00:00");
+                      setTrimEndTime("");
+                      refetch();
+                      setVideoKey(Date.now()); // Refresh video player
+                    },
+                    onError: (err: any) => {
+                      cutProgress.fail(err.message || "Trim failed");
+                      toast({ variant: "destructive", title: "Trim Failed", description: err.message });
+                    }
+                  });
+                }}
+                disabled={applyTrimMutation.isPending || cutProgress.isActive || ((!trimStartTime || trimStartTime === "00:00:00") && !trimEndTime)}
+                title={cutProgress.isActive ? "Another cut is in progress" : undefined}
+                className="flex items-center gap-2 bg-primary hover:bg-primary/90 text-white px-4 py-2.5 rounded-xl text-sm font-bold transition-all disabled:opacity-50 shadow-md"
+                data-testid="button-apply-trim"
+              >
+                {applyTrimMutation.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Scissors className="w-4 h-4" />}
+                Apply Trim Now
+              </button>
+
+              {operations && operations.length > 0 && (
+                <button
+                  onClick={() => {
+                    undoMutation.mutate(id, {
+                      onSuccess: (result) => {
+                        toast({ title: "Undo successful", description: result.message });
+                        refetch();
+                      },
+                      onError: (err: any) => {
+                        toast({ variant: "destructive", title: "Undo failed", description: err.message });
+                      }
+                    });
+                  }}
+                  disabled={undoMutation.isPending}
+                  className="flex items-center gap-2 bg-amber-100 hover:bg-amber-200 text-amber-800 px-4 py-2.5 rounded-xl text-sm font-medium transition-all disabled:opacity-50"
+                  data-testid="button-undo"
+                >
+                  {undoMutation.isPending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Undo2 className="w-4 h-4" />}
+                  Undo (v{operations.length})
+                </button>
+              )}
+            </div>
+
+            {/* Operation History & Re-transcribe */}
+            {operations && operations.length > 0 && (
+              <div className="mt-4 p-4 bg-green-50 border border-green-200 rounded-xl">
+                <div className="flex items-center justify-between gap-4 flex-wrap">
+                  <div className="flex items-center gap-3">
+                    <CheckCircle2 className="w-5 h-5 text-green-600" />
+                    <div>
+                      <p className="text-sm font-medium text-green-800">
+                        Video edited (v{operations.length})
+                      </p>
+                      <p className="text-xs text-green-600">
+                        {operations[operations.length - 1]?.description || 'Last operation completed'}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => {
+                        toast({ title: "Re-transcribing...", description: "This may take a few minutes" });
+                        retranscribeMutation.mutate(id, {
+                          onSuccess: () => {
+                            toast({ title: "Transcription started", description: "Video is being re-transcribed. Refresh in a few minutes." });
+                          },
+                          onError: (err: any) => {
+                            toast({ variant: "destructive", title: "Failed", description: err.message });
+                          }
+                        });
+                      }}
+                      disabled={retranscribeMutation.isPending || video.status === "transcribing"}
+                      className="flex items-center gap-2 bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded-lg text-sm font-medium transition-all disabled:opacity-50"
+                      data-testid="button-retranscribe"
+                    >
+                      {retranscribeMutation.isPending || video.status === "transcribing" ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-4 h-4" />
+                      )}
+                      {video.status === "transcribing" ? "Transcribing..." : "Re-transcribe"}
+                    </button>
+                    <button
+                      onClick={() => {
+                        // Show operation history modal or expand
+                        const historyText = operations.map((op, i) =>
+                          `v${op.version}: ${op.description} (${new Date(op.createdAt).toLocaleString()})`
+                        ).join('\n');
+                        toast({ title: "Edit History", description: historyText });
+                      }}
+                      className="flex items-center gap-2 bg-white border border-green-300 hover:bg-green-50 text-green-700 px-3 py-2 rounded-lg text-sm font-medium transition-all"
+                      data-testid="button-view-history"
+                    >
+                      <History className="w-4 h-4" />
+                      History
+                    </button>
+                  </div>
+                </div>
+                <p className="text-xs text-green-600 mt-2">
+                  After trimming, re-transcribe to get accurate timestamps for the edited video.
+                </p>
+              </div>
+            )}
           </section>
 
           {/* Transcript Card */}
           <section className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm">
-            <h2 className="text-xl font-bold font-display text-slate-900 mb-4">Transcript</h2>
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-xl font-bold font-display text-slate-900">Transcript</h2>
+              <Button
+                variant="outline"
+                onClick={() => setLocation(`/videos/${id}/captions`)}
+                className="flex items-center gap-2"
+                data-testid="button-manage-captions"
+              >
+                <Languages className="w-4 h-4" />
+                Manage Captions
+              </Button>
+            </div>
             <div className="bg-slate-50 rounded-xl p-4 h-64 overflow-y-auto border border-slate-100 text-sm leading-relaxed text-slate-600">
               <textarea
                 value={video.transcript || ""}
@@ -960,48 +1200,6 @@ export default function VideoEditor() {
             </div>
 
             <div className="space-y-3">
-              {/* Thumbnail + Title Paired Options */}
-              {video?.thumbnailOptions && Array.isArray(video.thumbnailOptions) && video.thumbnailOptions.length > 0 && (
-                <div className="space-y-2 mb-4">
-                  <p className="text-xs font-semibold text-slate-500 uppercase tracking-wider">AI-Generated Options (Thumbnail + Title pairs):</p>
-                  {(video.thumbnailOptions as Array<{text: string, prompt: string, title?: string}>).map((option, idx) => (
-                    <label
-                      key={idx}
-                      className={cn(
-                        "flex items-start gap-3 p-3 rounded-lg border cursor-pointer transition-all",
-                        formData.thumbnailPrompt.includes(option.text)
-                          ? "border-primary bg-primary/5 ring-2 ring-primary/20"
-                          : "border-slate-200 hover:border-slate-300"
-                      )}
-                    >
-                      <input
-                        type="radio"
-                        name="thumbnailOption"
-                        checked={formData.thumbnailPrompt.includes(option.text)}
-                        onChange={() => setFormData(p => ({
-                          ...p,
-                          thumbnailPrompt: `${option.prompt}. TEXT OVERLAY: "${option.text}"${option.title ? `. SUBTITLE: "${option.title}"` : ""}`,
-                          // Also update title if this option has a paired title
-                          ...(option.title ? { title: option.title } : {})
-                        }))}
-                        className="w-4 h-4 text-primary mt-1"
-                      />
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2 mb-1">
-                          <span className="inline-block px-2 py-0.5 bg-slate-900 text-white text-xs font-bold rounded">
-                            {option.text}
-                          </span>
-                        </div>
-                        {option.title && (
-                          <span className="block text-sm font-medium text-slate-700 mb-1">→ {option.title}</span>
-                        )}
-                        <span className="text-xs text-slate-400 line-clamp-1">{option.prompt}</span>
-                      </div>
-                    </label>
-                  ))}
-                </div>
-              )}
-
               <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider">Image Prompt</label>
               <textarea
                 value={formData.thumbnailPrompt}
@@ -1257,6 +1455,26 @@ TEXT OVERLAY: "YOUR TEXT HERE"`}
                           isPending={isPending}
                           onUpdate={(segmentId, data) => updateSegmentMutation.mutate({ segmentId, ...data })}
                           isUpdating={updateSegmentMutation.isPending}
+                          onApplyCutNow={(segmentId, startTime, endTime) => {
+                            // Use non-blocking progress toast for cuts
+                            cutProgress.start(video.title || 'Untitled Video');
+                            applyCutMutation.mutate({ id, startTime, endTime, segmentId }, {
+                              onSuccess: (result) => {
+                                cutProgress.complete(true, "Cut complete! Re-transcribing...");
+                                toast({ title: "Cut Complete", description: "Segment removed. Re-transcription started." });
+                                updateSegmentMutation.mutate({ segmentId, resolutionStatus: "resolved", resolutionNote: "Cut applied" });
+                                refetch();
+                                refetchConfCheck();
+                                setVideoKey(Date.now()); // Refresh video player
+                              },
+                              onError: (err: any) => {
+                                cutProgress.fail(err.message || "Cut failed");
+                                toast({ variant: "destructive", title: "Cut Failed", description: err.message });
+                              }
+                            });
+                          }}
+                          isApplyingCut={applyCutMutation.isPending}
+                          cutInProgress={cutProgress.isActive}
                         />
                       );
                     })}

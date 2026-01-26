@@ -4,6 +4,7 @@ import {
   users, type User, type UpsertUser, type UserRole,
   youtubeChannels, type YoutubeChannel, type InsertYoutubeChannel,
   userChannels, type UserChannel,
+  videoCaptions, type VideoCaption, type InsertVideoCaption,
   workbookProgress, type WorkbookProgress, type InsertWorkbookProgress,
   coreValues, type CoreValue, type InsertCoreValue,
   swotAnalyses, type SwotAnalysis, type InsertSwotAnalysis,
@@ -15,9 +16,11 @@ import {
   confidentialityChecks, type ConfidentialityCheck, type InsertConfidentialityCheck,
   searchQueries, type SearchQuery, type InsertSearchQuery,
   clientBusinesses, type ClientBusiness, type InsertClientBusiness,
-  leadSearches, type LeadSearch, type InsertLeadSearch,
+  localBusinessSearchHistory, type LocalBusinessSearchHistory, type InsertLocalBusinessSearchHistory,
   leads, type Lead, type InsertLead,
-  leadsSwotAnalyses, type LeadsSwotAnalysis, type InsertLeadsSwotAnalysis,
+  swotAnalysis, type SwotAnalysis, type InsertSwotAnalysis,
+  localBusinesses, type LocalBusiness,
+  clientBusinessSearch,
   companies, type Company, type InsertCompany,
   companyMemberships, type CompanyMembership, type InsertCompanyMembership, type CompanyMembershipRole,
   userSocialAccounts, type UserSocialAccount, type InsertUserSocialAccount, type SocialPlatform
@@ -90,21 +93,28 @@ export interface IStorage {
   
   // Client business operations
   getClientBusinesses(userId: string): Promise<ClientBusiness[]>;
+  getAllClientBusinesses(): Promise<ClientBusiness[]>;
   getClientBusiness(id: number): Promise<ClientBusiness | undefined>;
+  findClientBusinessByNameAndAddress(userId: string, name: string, address: string): Promise<ClientBusiness | undefined>;
   createClientBusiness(data: InsertClientBusiness): Promise<ClientBusiness>;
   updateClientBusiness(id: number, updates: Partial<InsertClientBusiness>): Promise<ClientBusiness>;
   deleteClientBusiness(id: number): Promise<void>;
+
+  // Local businesses operations (from Business Discovery Pipeline)
+  getLocalBusinessesByClient(clientId: number): Promise<LocalBusiness[]>;
+  getLocalBusinessesByClientAndType(clientId: number, businessType: string): Promise<LocalBusiness[]>;
+  getLocalBusiness(id: number): Promise<LocalBusiness | undefined>;
+
+  // Local business search history operations
+  createSearchHistory(data: InsertLocalBusinessSearchHistory): Promise<LocalBusinessSearchHistory>;
+  updateSearchHistory(id: number, updates: Partial<LocalBusinessSearchHistory>): Promise<LocalBusinessSearchHistory>;
+  getLatestSearchHistory(clientId: number): Promise<LocalBusinessSearchHistory | undefined>;
+  getSearchHistoryForClient(clientId: number): Promise<LocalBusinessSearchHistory[]>;
   
-  // Lead search operations
-  createLeadSearch(data: InsertLeadSearch): Promise<LeadSearch>;
-  updateLeadSearch(id: number, updates: Partial<LeadSearch>): Promise<LeadSearch>;
-  getLatestLeadSearch(clientId: number): Promise<LeadSearch | undefined>;
-  getLeadSearches(clientId: number): Promise<LeadSearch[]>;
-  
-  // Leads SWOT operations
-  createLeadsSwotAnalysis(data: InsertLeadsSwotAnalysis): Promise<LeadsSwotAnalysis>;
-  updateLeadsSwotAnalysis(id: number, updates: Partial<InsertLeadsSwotAnalysis>): Promise<LeadsSwotAnalysis>;
-  getSwotAnalysesForClient(clientId: number): Promise<LeadsSwotAnalysis[]>;
+  // SWOT analysis operations
+  createSwotAnalysis(data: InsertSwotAnalysis): Promise<SwotAnalysis>;
+  updateSwotAnalysis(id: number, updates: Partial<InsertSwotAnalysis>): Promise<SwotAnalysis>;
+  getSwotAnalysesForClient(clientId: number): Promise<SwotAnalysis[]>;
   
   // Semantic search operations
   getPublishedVideosWithTranscripts(): Promise<Video[]>;
@@ -131,6 +141,13 @@ export interface IStorage {
   createSocialAccount(data: InsertUserSocialAccount): Promise<UserSocialAccount>;
   updateSocialAccount(id: number, updates: Partial<InsertUserSocialAccount>): Promise<UserSocialAccount>;
   deleteSocialAccount(id: number): Promise<void>;
+
+  // Video caption operations
+  getVideoCaptions(videoId: number): Promise<VideoCaption[]>;
+  getVideoCaption(videoId: number, language: string): Promise<VideoCaption | undefined>;
+  createVideoCaption(data: InsertVideoCaption): Promise<VideoCaption>;
+  updateVideoCaption(id: number, updates: Partial<InsertVideoCaption>): Promise<VideoCaption>;
+  deleteVideoCaption(videoId: number, language: string): Promise<void>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -575,12 +592,27 @@ export class DatabaseStorage implements IStorage {
       .where(eq(clientBusinesses.userId, userId))
       .orderBy(desc(clientBusinesses.createdAt));
   }
+
+  async getAllClientBusinesses(): Promise<ClientBusiness[]> {
+    return db.select().from(clientBusinesses)
+      .orderBy(desc(clientBusinesses.createdAt));
+  }
   
   async getClientBusiness(id: number): Promise<ClientBusiness | undefined> {
     const [client] = await db.select().from(clientBusinesses).where(eq(clientBusinesses.id, id));
     return client;
   }
-  
+
+  async findClientBusinessByNameAndAddress(userId: string, name: string, address: string): Promise<ClientBusiness | undefined> {
+    const [client] = await db.select().from(clientBusinesses)
+      .where(and(
+        eq(clientBusinesses.userId, userId),
+        eq(clientBusinesses.name, name),
+        eq(clientBusinesses.address, address)
+      ));
+    return client;
+  }
+
   async createClientBusiness(data: InsertClientBusiness): Promise<ClientBusiness> {
     const [newClient] = await db.insert(clientBusinesses).values(data).returning();
     return newClient;
@@ -595,55 +627,82 @@ export class DatabaseStorage implements IStorage {
   }
   
   async deleteClientBusiness(id: number): Promise<void> {
+    // Delete related records first (cascade)
+    await db.delete(swotAnalysis).where(eq(swotAnalysis.clientBusinessId, id));
+    await db.delete(localBusinesses).where(eq(localBusinesses.clientBusinessId, id));
+    await db.delete(clientBusinessSearch).where(eq(clientBusinessSearch.clientBusinessId, id));
+    // Now delete the client business
     await db.delete(clientBusinesses).where(eq(clientBusinesses.id, id));
   }
-  
-  // Lead search operations
-  async createLeadSearch(data: InsertLeadSearch): Promise<LeadSearch> {
-    const [newSearch] = await db.insert(leadSearches).values(data as any).returning();
+
+  // Local businesses operations (from Business Discovery Pipeline)
+  async getLocalBusinessesByClient(clientId: number): Promise<LocalBusiness[]> {
+    return db.select().from(localBusinesses)
+      .where(eq(localBusinesses.clientBusinessId, clientId))
+      .orderBy(desc(localBusinesses.createdAt));
+  }
+
+  async getLocalBusinessesByClientAndType(clientId: number, businessType: string): Promise<LocalBusiness[]> {
+    return db.select().from(localBusinesses)
+      .where(and(
+        eq(localBusinesses.clientBusinessId, clientId),
+        eq(localBusinesses.businessType, businessType as any)
+      ))
+      .orderBy(desc(localBusinesses.rating));
+  }
+
+  async getLocalBusiness(id: number): Promise<LocalBusiness | undefined> {
+    const [business] = await db.select().from(localBusinesses)
+      .where(eq(localBusinesses.id, id));
+    return business;
+  }
+
+  // Local business search history operations
+  async createSearchHistory(data: InsertLocalBusinessSearchHistory): Promise<LocalBusinessSearchHistory> {
+    const [newSearch] = await db.insert(localBusinessSearchHistory).values(data as any).returning();
     return newSearch;
   }
-  
-  async updateLeadSearch(id: number, updates: Partial<LeadSearch>): Promise<LeadSearch> {
-    const [updated] = await db.update(leadSearches)
+
+  async updateSearchHistory(id: number, updates: Partial<LocalBusinessSearchHistory>): Promise<LocalBusinessSearchHistory> {
+    const [updated] = await db.update(localBusinessSearchHistory)
       .set(updates as any)
-      .where(eq(leadSearches.id, id))
+      .where(eq(localBusinessSearchHistory.id, id))
       .returning();
     return updated;
   }
-  
-  async getLatestLeadSearch(clientId: number): Promise<LeadSearch | undefined> {
-    const [search] = await db.select().from(leadSearches)
-      .where(eq(leadSearches.clientBusinessId, clientId))
-      .orderBy(desc(leadSearches.createdAt))
+
+  async getLatestSearchHistory(clientId: number): Promise<LocalBusinessSearchHistory | undefined> {
+    const [search] = await db.select().from(localBusinessSearchHistory)
+      .where(eq(localBusinessSearchHistory.clientBusinessId, clientId))
+      .orderBy(desc(localBusinessSearchHistory.createdAt))
       .limit(1);
     return search;
   }
-  
-  async getLeadSearches(clientId: number): Promise<LeadSearch[]> {
-    return db.select().from(leadSearches)
-      .where(eq(leadSearches.clientBusinessId, clientId))
-      .orderBy(desc(leadSearches.createdAt));
+
+  async getSearchHistoryForClient(clientId: number): Promise<LocalBusinessSearchHistory[]> {
+    return db.select().from(localBusinessSearchHistory)
+      .where(eq(localBusinessSearchHistory.clientBusinessId, clientId))
+      .orderBy(desc(localBusinessSearchHistory.createdAt));
   }
   
-  // Leads SWOT operations
-  async createLeadsSwotAnalysis(data: InsertLeadsSwotAnalysis): Promise<LeadsSwotAnalysis> {
-    const [newAnalysis] = await db.insert(leadsSwotAnalyses).values(data).returning();
+  // SWOT analysis operations
+  async createSwotAnalysis(data: InsertSwotAnalysis): Promise<SwotAnalysis> {
+    const [newAnalysis] = await db.insert(swotAnalysis).values(data).returning();
     return newAnalysis;
   }
-  
-  async updateLeadsSwotAnalysis(id: number, updates: Partial<InsertLeadsSwotAnalysis>): Promise<LeadsSwotAnalysis> {
-    const [updated] = await db.update(leadsSwotAnalyses)
+
+  async updateSwotAnalysis(id: number, updates: Partial<InsertSwotAnalysis>): Promise<SwotAnalysis> {
+    const [updated] = await db.update(swotAnalysis)
       .set(updates)
-      .where(eq(leadsSwotAnalyses.id, id))
+      .where(eq(swotAnalysis.id, id))
       .returning();
     return updated;
   }
-  
-  async getSwotAnalysesForClient(clientId: number): Promise<LeadsSwotAnalysis[]> {
-    return db.select().from(leadsSwotAnalyses)
-      .where(eq(leadsSwotAnalyses.clientBusinessId, clientId))
-      .orderBy(desc(leadsSwotAnalyses.createdAt));
+
+  async getSwotAnalysesForClient(clientId: number): Promise<SwotAnalysis[]> {
+    return db.select().from(swotAnalysis)
+      .where(eq(swotAnalysis.clientBusinessId, clientId))
+      .orderBy(desc(swotAnalysis.createdAt));
   }
   
   // Semantic search operations
@@ -771,6 +830,36 @@ export class DatabaseStorage implements IStorage {
 
   async deleteSocialAccount(id: number): Promise<void> {
     await db.delete(userSocialAccounts).where(eq(userSocialAccounts.id, id));
+  }
+
+  // Video caption operations
+  async getVideoCaptions(videoId: number): Promise<VideoCaption[]> {
+    return db.select().from(videoCaptions).where(eq(videoCaptions.videoId, videoId));
+  }
+
+  async getVideoCaption(videoId: number, language: string): Promise<VideoCaption | undefined> {
+    const [caption] = await db.select().from(videoCaptions)
+      .where(and(eq(videoCaptions.videoId, videoId), eq(videoCaptions.language, language)));
+    return caption;
+  }
+
+  async createVideoCaption(data: InsertVideoCaption): Promise<VideoCaption> {
+    const [newCaption] = await db.insert(videoCaptions).values(data).returning();
+    return newCaption;
+  }
+
+  async updateVideoCaption(id: number, updates: Partial<InsertVideoCaption>): Promise<VideoCaption> {
+    const [updated] = await db
+      .update(videoCaptions)
+      .set({ ...updates, updatedAt: new Date() })
+      .where(eq(videoCaptions.id, id))
+      .returning();
+    return updated;
+  }
+
+  async deleteVideoCaption(videoId: number, language: string): Promise<void> {
+    await db.delete(videoCaptions)
+      .where(and(eq(videoCaptions.videoId, videoId), eq(videoCaptions.language, language)));
   }
 }
 

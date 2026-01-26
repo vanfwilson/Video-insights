@@ -1,4 +1,4 @@
-import { pgTable, text, serial, integer, boolean, timestamp, varchar, jsonb } from "drizzle-orm/pg-core";
+import { pgTable, text, serial, integer, boolean, timestamp, varchar, jsonb, doublePrecision, uniqueIndex } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 import { users } from "./models/auth";
@@ -84,6 +84,61 @@ export const videosRelations = relations(videos, ({ one }) => ({
 
 export type Video = typeof videos.$inferSelect;
 export type InsertVideo = z.infer<typeof insertVideoSchema>;
+
+// ============================================
+// VIDEO CAPTIONS (multi-language support)
+// ============================================
+
+export const videoCaptions = pgTable("video_captions", {
+  id: serial("id").primaryKey(),
+  videoId: integer("video_id").references(() => videos.id, { onDelete: "cascade" }).notNull(),
+  language: varchar("language", { length: 10 }).default("en").notNull(),
+  languageName: varchar("language_name", { length: 100 }).default("English"),
+  content: text("content").notNull(),
+  format: varchar("format", { length: 20 }).default("srt"),
+  youtubeCaptionId: varchar("youtube_caption_id", { length: 100 }),
+  isOriginal: boolean("is_original").default(false),
+  isAutoTranslated: boolean("is_auto_translated").default(false),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+export const insertVideoCaptionSchema = createInsertSchema(videoCaptions).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+});
+
+export type VideoCaption = typeof videoCaptions.$inferSelect;
+export type InsertVideoCaption = z.infer<typeof insertVideoCaptionSchema>;
+
+// Supported languages for caption translation
+export const SUPPORTED_LANGUAGES: Record<string, string> = {
+  // English variants
+  "en-US": "English (US)",
+  "en-GB": "English (UK)",
+  "en-AU": "English (Australia)",
+  "en-CA": "English (Canada)",
+  // Spanish variants
+  "es-MX": "Spanish (Mexico)",
+  "es-ES": "Spanish (Spain)",
+  // French variants
+  "fr-CA": "French (Canada)",
+  "fr-FR": "French (France)",
+  // South Asian
+  "hi": "Hindi",
+  "ur": "Urdu",
+  "pa": "Punjabi",
+  "bn": "Bengali",
+  "tl": "Tagalog (Filipino)",
+  // East Asian
+  "zh": "Chinese (Mandarin)",
+  "ja": "Japanese",
+  "ko": "Korean",
+  // Southeast Asian
+  "ms": "Malay",
+  "id": "Indonesian",
+};
 
 // Confidentiality segment type
 export const confidentialitySegmentSchema = z.object({
@@ -216,12 +271,17 @@ export const clientBusinesses = pgTable("client_businesses", {
   zipCode: text("zip_code"),
   city: text("city"),
   state: text("state"),
+  latitude: doublePrecision("latitude"),
+  longitude: doublePrecision("longitude"),
   notes: text("notes"),
   aiPreferences: jsonb("ai_preferences").$type<AiModelPreferences>(),
   isActive: boolean("is_active").default(true),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
-});
+}, (table) => ({
+  // Prevent duplicate client businesses for the same user (same name and address)
+  userNameAddressUnique: uniqueIndex("client_businesses_user_name_address_key").on(table.userId, table.name, table.address),
+}));
 
 export const insertClientBusinessSchema = createInsertSchema(clientBusinesses).omit({ 
   id: true, 
@@ -234,6 +294,7 @@ export type InsertClientBusiness = z.infer<typeof insertClientBusinessSchema>;
 
 // Lead business schema (for JSONB storage) - aligned with n8n businesses table
 export const leadBusinessSchema = z.object({
+  id: z.number().optional(),
   position: z.number().optional(),
   title: z.string(),
   placeId: z.string().optional(),
@@ -274,8 +335,8 @@ export type LeadBusiness = z.infer<typeof leadBusinessSchema>;
 export const searchTypesEnum = ["ideal_customer", "competitor", "partner"] as const;
 export type SearchType = typeof searchTypesEnum[number];
 
-// Lead search schedules table
-export const leadSearchSchedules = pgTable("lead_search_schedules", {
+// Client business search schedules table
+export const clientBusinessSearch = pgTable("client_business_search", {
   id: serial("id").primaryKey(),
   clientBusinessId: integer("client_business_id").references(() => clientBusinesses.id).notNull(),
   userId: varchar("user_id").references(() => users.id).notNull(),
@@ -292,44 +353,44 @@ export const leadSearchSchedules = pgTable("lead_search_schedules", {
   updatedAt: timestamp("updated_at").defaultNow(),
 });
 
-export const insertLeadSearchScheduleSchema = createInsertSchema(leadSearchSchedules).omit({ 
-  id: true, 
+export const insertClientBusinessSearchSchema = createInsertSchema(clientBusinessSearch).omit({
+  id: true,
   createdAt: true,
   updatedAt: true
 });
 
-export type LeadSearchSchedule = typeof leadSearchSchedules.$inferSelect;
-export type InsertLeadSearchSchedule = z.infer<typeof insertLeadSearchScheduleSchema>;
+export type ClientBusinessSearch = typeof clientBusinessSearch.$inferSelect;
+export type InsertClientBusinessSearch = z.infer<typeof insertClientBusinessSearchSchema>;
 
-// Lead searches table
-export const leadSearches = pgTable("lead_searches", {
+// Local business search history table
+export const localBusinessSearchHistory = pgTable("local_business_search_history", {
   id: serial("id").primaryKey(),
   clientBusinessId: integer("client_business_id").references(() => clientBusinesses.id).notNull(),
-  userId: varchar("user_id").references(() => users.id).notNull(),
+  userId: varchar("user_id").notNull(),
   keyword: text("keyword").notNull(),
   geo: text("geo").notNull(),
   startOffset: integer("start_offset").default(0),
-  // Search options
-  searchTypes: text("search_types").array().$type<SearchType[]>().default(["ideal_customer", "competitor", "partner"]),
+  searchTypes: jsonb("search_types").$type<SearchType[]>().default(["ideal_customer", "competitor", "partner"]),
   verifyEmailsRequested: boolean("verify_emails_requested").default(false),
-  status: text("status", { 
-    enum: ["pending", "running", "completed", "error"] 
+  status: text("status", {
+    enum: ["pending", "running", "completed", "error"]
   }).default("pending").notNull(),
   results: jsonb("results").$type<LeadBusiness[]>(),
   totalFound: integer("total_found").default(0),
   errorMessage: text("error_message"),
+  triggerSource: text("trigger_source").default("manual"),
   createdAt: timestamp("created_at").defaultNow(),
   completedAt: timestamp("completed_at"),
 });
 
-export const insertLeadSearchSchema = createInsertSchema(leadSearches).omit({ 
-  id: true, 
+export const insertLocalBusinessSearchHistorySchema = createInsertSchema(localBusinessSearchHistory).omit({
+  id: true,
   createdAt: true,
-  completedAt: true 
+  completedAt: true
 });
 
-export type LeadSearch = typeof leadSearches.$inferSelect;
-export type InsertLeadSearch = z.infer<typeof insertLeadSearchSchema>;
+export type LocalBusinessSearchHistory = typeof localBusinessSearchHistory.$inferSelect;
+export type InsertLocalBusinessSearchHistory = z.infer<typeof insertLocalBusinessSearchHistorySchema>;
 
 // Leads table (normalized storage) - aligned with n8n businesses table
 export const leads = pgTable("leads", {
@@ -396,6 +457,42 @@ export const insertLeadSchema = createInsertSchema(leads).omit({
 export type Lead = typeof leads.$inferSelect;
 export type InsertLead = z.infer<typeof insertLeadSchema>;
 
+// Local Businesses table (populated by n8n Business Discovery Pipeline)
+export const localBusinesses = pgTable("local_businesses", {
+  id: serial("id").primaryKey(),
+  clientBusinessId: integer("client_business_id").references(() => clientBusinesses.id).notNull(),
+  userId: varchar("user_id").references(() => users.id),
+  searchId: integer("search_id"),
+  position: integer("position"),
+  name: text("name").notNull(),
+  placeId: text("place_id"),
+  address: text("address"),
+  city: text("city"),
+  state: text("state"),
+  zipCode: text("zip_code"),
+  phone: text("phone"),
+  website: text("website"),
+  email: text("email"),
+  rating: doublePrecision("rating"),
+  reviewCount: integer("review_count"),
+  businessType: text("business_type", {
+    enum: ["competitor", "partner", "lead"]
+  }).notNull(),
+  industryLabel: text("industry_label"),
+  category: text("category"),
+  latitude: doublePrecision("latitude"),
+  longitude: doublePrecision("longitude"),
+  distanceMiles: doublePrecision("distance_miles"),
+  rawData: jsonb("raw_data"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+}, (table) => ({
+  clientPlaceUnique: uniqueIndex("local_businesses_client_business_id_place_id_key").on(table.clientBusinessId, table.placeId),
+}));
+
+export type LocalBusiness = typeof localBusinesses.$inferSelect;
+export type InsertLocalBusiness = typeof localBusinesses.$inferInsert;
+
 // SWOT item schema (for leads SWOT)
 export const swotItemSchema = z.object({
   text: z.string(),
@@ -418,11 +515,16 @@ export type SwotItem = z.infer<typeof swotItemSchema>;
 // Source type for SWOT analysis
 export type SwotSource = z.infer<typeof swotSourceSchema>;
 
+// SWOT analysis scope types
+export const swotScopeEnum = ["local", "national"] as const;
+export type SwotScope = typeof swotScopeEnum[number];
+
 // Leads SWOT analyses table (for competitor analysis - different from workbook SWOT)
-export const leadsSwotAnalyses = pgTable("swot_analyses", {
+export const swotAnalysis = pgTable("swot_analysis", {
   id: serial("id").primaryKey(),
   clientBusinessId: integer("client_business_id").references(() => clientBusinesses.id).notNull(),
   userId: varchar("user_id").references(() => users.id).notNull(),
+  scope: text("scope", { enum: swotScopeEnum }).default("local").notNull(),
   strengths: jsonb("strengths").$type<SwotItem[]>(),
   weaknesses: jsonb("weaknesses").$type<SwotItem[]>(),
   opportunities: jsonb("opportunities").$type<SwotItem[]>(),
@@ -432,6 +534,8 @@ export const leadsSwotAnalyses = pgTable("swot_analyses", {
   verificationNotes: text("verification_notes"),
   modelUsed: text("model_used"),
   leadsAnalyzed: integer("leads_analyzed").default(0),
+  competitorsAnalyzed: integer("competitors_analyzed").default(0),
+  partnersAnalyzed: integer("partners_analyzed").default(0),
   status: text("status", {
     enum: ["pending", "generating", "completed", "error"]
   }).default("pending").notNull(),
@@ -440,11 +544,56 @@ export const leadsSwotAnalyses = pgTable("swot_analyses", {
   completedAt: timestamp("completed_at"),
 });
 
-export const insertLeadsSwotAnalysisSchema = createInsertSchema(leadsSwotAnalyses).omit({ 
-  id: true, 
+export const insertSwotAnalysisSchema = createInsertSchema(swotAnalysis).omit({
+  id: true,
   createdAt: true,
-  completedAt: true 
+  completedAt: true
 });
 
-export type LeadsSwotAnalysis = typeof leadsSwotAnalyses.$inferSelect;
-export type InsertLeadsSwotAnalysis = z.infer<typeof insertLeadsSwotAnalysisSchema>;
+export type SwotAnalysis = typeof swotAnalysis.$inferSelect;
+export type InsertSwotAnalysis = z.infer<typeof insertSwotAnalysisSchema>;
+
+// ============================================
+// VIDEO OPERATIONS HISTORY (for reversible cuts)
+// ============================================
+
+export const videoOperations = pgTable("video_operations", {
+  id: serial("id").primaryKey(),
+  videoId: integer("video_id").references(() => videos.id).notNull(),
+  userId: varchar("user_id").references(() => users.id).notNull(),
+
+  // Operation details
+  operationType: text("operation_type", {
+    enum: ["trim_start", "trim_end", "cut_segment", "undo"]
+  }).notNull(),
+
+  // Timestamps in milliseconds
+  startMs: integer("start_ms"),
+  endMs: integer("end_ms"),
+
+  // File tracking for reversibility
+  inputFile: text("input_file").notNull(),  // File before operation
+  outputFile: text("output_file").notNull(), // File after operation
+
+  // Version tracking
+  version: integer("version").notNull(), // Incremental version number
+
+  // Optional reference to confidentiality segment
+  confidentialitySegmentId: text("confidentiality_segment_id"),
+
+  // Metadata
+  description: text("description"),
+  isReverted: boolean("is_reverted").default(false),
+  revertedAt: timestamp("reverted_at"),
+  revertedBy: varchar("reverted_by").references(() => users.id),
+
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
+export const insertVideoOperationSchema = createInsertSchema(videoOperations).omit({
+  id: true,
+  createdAt: true
+});
+
+export type VideoOperation = typeof videoOperations.$inferSelect;
+export type InsertVideoOperation = z.infer<typeof insertVideoOperationSchema>;
