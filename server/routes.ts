@@ -2171,6 +2171,290 @@ Analyze this video's relevance to the user's question.`
     }
   });
 
+  // ===========================================
+  // VIDEO INVENTORY ROUTES
+  // ===========================================
+
+  // Get inventory statistics by processing stage
+  app.get('/api/inventory/stats', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const stats = await storage.getInventoryStats(userId);
+      res.json(stats);
+    } catch (error: any) {
+      console.error("Error fetching inventory stats:", error);
+      res.status(500).json({ message: "Failed to fetch inventory stats" });
+    }
+  });
+
+  // Get videos by processing stage
+  app.get('/api/inventory/videos', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const stage = req.query.stage as string || 'in_queue';
+      const videos = await storage.getVideosByProcessingStage(userId, stage);
+      res.json(videos);
+    } catch (error: any) {
+      console.error("Error fetching videos by stage:", error);
+      res.status(500).json({ message: "Failed to fetch videos" });
+    }
+  });
+
+  // Add video to inventory from cloud storage
+  app.post('/api/inventory/add', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const { name, sourceUrl, sourceProvider, categoryId } = req.body;
+
+      if (!name || !sourceUrl) {
+        return res.status(400).json({ message: "Name and source URL are required" });
+      }
+
+      const video = await storage.createVideo({
+        userId,
+        originalFilename: name,
+        storagePath: sourceUrl, // Store cloud path as storage path
+        sourceUrl: sourceUrl,
+        sourceProvider: sourceProvider || 'dropbox',
+        categoryId: categoryId || null,
+        status: 'uploading',
+        processingStage: 'in_queue',
+      });
+
+      res.json(video);
+    } catch (error: any) {
+      console.error("Error adding video to inventory:", error);
+      res.status(500).json({ message: "Failed to add video to inventory" });
+    }
+  });
+
+  // Extract captions via n8n webhook
+  app.post('/api/inventory/videos/:id/extract-captions', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const videoId = Number(req.params.id);
+      const video = await storage.getVideo(videoId);
+
+      if (!video) {
+        return res.status(404).json({ message: "Video not found" });
+      }
+
+      if (video.userId !== userId) {
+        return res.status(403).json({ message: "Access denied" });
+      }
+
+      // Get the source URL (Dropbox path or URL)
+      const sourcePath = video.sourceUrl || video.storagePath;
+
+      // N8N webhook URL for caption extraction
+      const n8nWebhookUrl = process.env.N8N_CAPTION_WEBHOOK_URL;
+
+      if (!n8nWebhookUrl) {
+        // If no webhook configured, mark video as needing manual processing
+        console.warn("N8N_CAPTION_WEBHOOK_URL not configured, skipping webhook");
+        await storage.updateVideo(videoId, {
+          status: 'transcribing',
+          processingStage: 'uploaded'
+        });
+        return res.json({
+          message: "Caption extraction queued (webhook not configured)",
+          video: await storage.getVideo(videoId)
+        });
+      }
+
+      // Call n8n webhook with video path
+      try {
+        await axios.post(n8nWebhookUrl, {
+          videoId,
+          sourcePath,
+          sourceProvider: video.sourceProvider || 'dropbox',
+          userId,
+          callbackUrl: `${req.protocol}://${req.get('host')}/api/inventory/videos/${videoId}/captions-callback`
+        }, {
+          timeout: 10000 // 10 second timeout for the webhook call itself
+        });
+      } catch (webhookError: any) {
+        console.error("Webhook call failed:", webhookError.message);
+        // Continue even if webhook fails - mark as processing
+      }
+
+      // Update video status
+      await storage.updateVideo(videoId, {
+        status: 'transcribing',
+        processingStage: 'uploaded'
+      });
+
+      res.json({
+        message: "Caption extraction started",
+        estimatedTime: "30 seconds",
+        video: await storage.getVideo(videoId)
+      });
+    } catch (error: any) {
+      console.error("Error starting caption extraction:", error);
+      res.status(500).json({ message: "Failed to start caption extraction" });
+    }
+  });
+
+  // Callback endpoint for n8n to deliver captions (no auth - called by n8n)
+  app.post('/api/inventory/videos/:id/captions-callback', async (req, res) => {
+    try {
+      const videoId = Number(req.params.id);
+      const { captions, transcript, error } = req.body;
+
+      const video = await storage.getVideo(videoId);
+      if (!video) {
+        return res.status(404).json({ message: "Video not found" });
+      }
+
+      if (error) {
+        await storage.updateVideo(videoId, {
+          status: 'failed',
+          errorMessage: error
+        });
+        return res.json({ received: true, status: 'failed' });
+      }
+
+      await storage.updateVideo(videoId, {
+        transcript: transcript || captions,
+        captions: captions ? JSON.parse(captions) : null,
+        captionsExtractedAt: new Date(),
+        status: 'ready_to_edit',
+        processingStage: 'uploaded'
+      });
+
+      res.json({ received: true, status: 'success' });
+    } catch (error: any) {
+      console.error("Captions callback error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Update video processing stage
+  app.patch('/api/inventory/videos/:id/stage', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const videoId = Number(req.params.id);
+      const { stage } = req.body;
+
+      const video = await storage.getVideo(videoId);
+      if (!video || video.userId !== userId) {
+        return res.status(404).json({ message: "Video not found" });
+      }
+
+      const validStages = ['in_queue', 'uploaded', 'ready_to_publish', 'published', 'ready_for_clips'];
+      if (!validStages.includes(stage)) {
+        return res.status(400).json({ message: "Invalid processing stage" });
+      }
+
+      const updated = await storage.updateVideo(videoId, { processingStage: stage });
+      res.json(updated);
+    } catch (error: any) {
+      console.error("Error updating video stage:", error);
+      res.status(500).json({ message: "Failed to update video stage" });
+    }
+  });
+
+  // ===========================================
+  // VIDEO CATEGORIES ROUTES
+  // ===========================================
+
+  // Get all categories for user
+  app.get('/api/video-categories', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const categories = await storage.getVideoCategories(userId);
+      res.json(categories);
+    } catch (error: any) {
+      console.error("Error fetching video categories:", error);
+      res.status(500).json({ message: "Failed to fetch categories" });
+    }
+  });
+
+  // Create new category
+  app.post('/api/video-categories', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const { name, color } = req.body;
+
+      if (!name || typeof name !== 'string' || name.trim().length === 0) {
+        return res.status(400).json({ message: "Category name is required" });
+      }
+
+      const category = await storage.createVideoCategory({
+        userId,
+        name: name.trim(),
+        color: color || '#6366f1'
+      });
+      res.json(category);
+    } catch (error: any) {
+      console.error("Error creating video category:", error);
+      res.status(500).json({ message: "Failed to create category" });
+    }
+  });
+
+  // Delete category
+  app.delete('/api/video-categories/:id', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const categoryId = Number(req.params.id);
+      await storage.deleteVideoCategory(categoryId, userId);
+      res.json({ success: true });
+    } catch (error: any) {
+      console.error("Error deleting video category:", error);
+      res.status(500).json({ message: "Failed to delete category" });
+    }
+  });
+
+  // Update video category
+  app.patch('/api/videos/:id/category', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const videoId = Number(req.params.id);
+      const { categoryId } = req.body;
+
+      const video = await storage.getVideo(videoId);
+      if (!video || video.userId !== userId) {
+        return res.status(404).json({ message: "Video not found" });
+      }
+
+      const updated = await storage.updateVideo(videoId, { categoryId: categoryId || null });
+      res.json(updated);
+    } catch (error: any) {
+      console.error("Error updating video category:", error);
+      res.status(500).json({ message: "Failed to update video category" });
+    }
+  });
+
+  // Update video hashtags
+  app.patch('/api/videos/:id/hashtags', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const videoId = Number(req.params.id);
+      const { hashtags } = req.body;
+
+      const video = await storage.getVideo(videoId);
+      if (!video || video.userId !== userId) {
+        return res.status(404).json({ message: "Video not found" });
+      }
+
+      const updated = await storage.updateVideo(videoId, { videoHashtags: hashtags });
+      res.json(updated);
+    } catch (error: any) {
+      console.error("Error updating video hashtags:", error);
+      res.status(500).json({ message: "Failed to update video hashtags" });
+    }
+  });
+
   return httpServer;
 }
 

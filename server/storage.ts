@@ -1,5 +1,5 @@
 import { db } from "./db";
-import { 
+import {
   videos, type InsertVideo, type Video,
   users, type User, type UpsertUser, type UserRole,
   youtubeChannels, type YoutubeChannel, type InsertYoutubeChannel,
@@ -17,9 +17,10 @@ import {
   clientBusinesses, type ClientBusiness, type InsertClientBusiness,
   leadSearches, type LeadSearch, type InsertLeadSearch,
   leads, type Lead, type InsertLead,
-  leadsSwotAnalyses, type LeadsSwotAnalysis, type InsertLeadsSwotAnalysis
+  leadsSwotAnalyses, type LeadsSwotAnalysis, type InsertLeadsSwotAnalysis,
+  videoCategories, type VideoCategory, type InsertVideoCategory, type ProcessingStage
 } from "@shared/schema";
-import { eq, and, desc, isNotNull } from "drizzle-orm";
+import { eq, and, desc, isNotNull, sql } from "drizzle-orm";
 
 export interface IStorage {
   // Video operations
@@ -656,6 +657,84 @@ export class DatabaseStorage implements IStorage {
   
   async getAllVideos(): Promise<Video[]> {
     return db.select().from(videos).orderBy(desc(videos.createdAt));
+  }
+
+  // ===========================================
+  // VIDEO INVENTORY OPERATIONS
+  // ===========================================
+
+  async getInventoryStats(userId: string): Promise<{
+    in_queue: number;
+    uploaded: number;
+    ready_to_publish: number;
+    published: number;
+    ready_for_clips: number;
+    total: number;
+  }> {
+    const result = await db.select({
+      processingStage: videos.processingStage,
+      count: sql<number>`count(*)::int`
+    })
+    .from(videos)
+    .where(eq(videos.userId, userId))
+    .groupBy(videos.processingStage);
+
+    const stats = {
+      in_queue: 0,
+      uploaded: 0,
+      ready_to_publish: 0,
+      published: 0,
+      ready_for_clips: 0,
+      total: 0
+    };
+
+    for (const row of result) {
+      const stage = (row.processingStage || 'in_queue') as ProcessingStage;
+      if (stage in stats) {
+        stats[stage] = row.count;
+      }
+      stats.total += row.count;
+    }
+
+    return stats;
+  }
+
+  async getVideosByProcessingStage(userId: string, stage: string): Promise<Video[]> {
+    return db.select().from(videos)
+      .where(and(
+        eq(videos.userId, userId),
+        eq(videos.processingStage, stage)
+      ))
+      .orderBy(desc(videos.createdAt));
+  }
+
+  // ===========================================
+  // VIDEO CATEGORIES OPERATIONS
+  // ===========================================
+
+  async getVideoCategories(userId: string): Promise<VideoCategory[]> {
+    return db.select().from(videoCategories)
+      .where(eq(videoCategories.userId, userId))
+      .orderBy(videoCategories.name);
+  }
+
+  async createVideoCategory(data: InsertVideoCategory): Promise<VideoCategory> {
+    const [category] = await db.insert(videoCategories).values(data).returning();
+    return category;
+  }
+
+  async deleteVideoCategory(id: number, userId: string): Promise<void> {
+    // First, remove category from any videos using it
+    await db.update(videos)
+      .set({ categoryId: null })
+      .where(eq(videos.categoryId, id));
+
+    // Then delete the category
+    await db.delete(videoCategories)
+      .where(and(
+        eq(videoCategories.id, id),
+        eq(videoCategories.userId, userId)
+      ));
   }
 }
 

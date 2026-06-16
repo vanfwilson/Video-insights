@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import { useRoute, useLocation } from "wouter";
-import { 
-  useVideo, 
-  useVideoStatus, 
-  useUpdateVideo, 
-  useGenerateMetadata, 
+import {
+  useVideo,
+  useVideoStatus,
+  useUpdateVideo,
+  useGenerateMetadata,
   useGenerateThumbnail,
   usePublishVideo,
   usePublishInfo,
@@ -15,18 +15,22 @@ import {
 import { useAuth } from "@/hooks/use-auth";
 import { StatusBadge } from "@/components/StatusBadge";
 import { useToast } from "@/hooks/use-toast";
-import { 
-  Loader2, Wand2, Youtube, Save, ArrowLeft, Image as ImageIcon, 
+import {
+  Loader2, Wand2, Youtube, Save, ArrowLeft, Image as ImageIcon,
   Lock, Globe, EyeOff, CheckCircle2, RefreshCw, Scissors, Sparkles, Clock,
-  Shield, AlertTriangle
+  Shield, AlertTriangle, Hash, Tag, Plus
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { motion, AnimatePresence } from "framer-motion";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from "@/components/ui/dialog";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { apiRequest } from "@/lib/queryClient";
-import type { ConfidentialityCheck } from "@shared/schema";
+import type { ConfidentialityCheck, VideoCategory } from "@shared/schema";
 
 export default function VideoEditor() {
   const [, params] = useRoute("/videos/:id");
@@ -141,6 +145,34 @@ export default function VideoEditor() {
     }
   }, [publishInfo, selectedChannelId]);
 
+  // Fetch video categories
+  const { data: categories } = useQuery<VideoCategory[]>({
+    queryKey: ['/api/video-categories'],
+    queryFn: async () => {
+      const res = await fetch('/api/video-categories', { credentials: 'include' });
+      if (!res.ok) return [];
+      return res.json();
+    },
+  });
+
+  // Category management state
+  const [showCategoryDialog, setShowCategoryDialog] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState('');
+
+  // Create category mutation
+  const createCategoryMutation = useMutation({
+    mutationFn: async (name: string) => {
+      const res = await apiRequest('POST', '/api/video-categories', { name });
+      return res.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['/api/video-categories'] });
+      setNewCategoryName('');
+      setShowCategoryDialog(false);
+      toast({ title: 'Category created' });
+    }
+  });
+
   // Local state for form
   const [formData, setFormData] = useState({
     title: "",
@@ -149,6 +181,8 @@ export default function VideoEditor() {
     thumbnailPrompt: "",
     speakerImageUrl: "",
     privacyStatus: "private" as "public" | "private" | "unlisted",
+    categoryId: null as number | null,
+    videoHashtags: "",
   });
 
   // Sync local state when data loads
@@ -161,6 +195,8 @@ export default function VideoEditor() {
         thumbnailPrompt: video.thumbnailPrompt || "",
         speakerImageUrl: video.speakerImageUrl || "",
         privacyStatus: (video.privacyStatus as any) || "private",
+        categoryId: video.categoryId || null,
+        videoHashtags: video.videoHashtags || "",
       });
     }
   }, [video]);
@@ -389,6 +425,81 @@ export default function VideoEditor() {
                   className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:border-primary focus:ring-4 focus:ring-primary/10 outline-none transition-all text-sm font-mono text-slate-600"
                   placeholder="tag1, tag2, tag3"
                 />
+              </div>
+
+              {/* Category Dropdown */}
+              <div>
+                <label className="block text-sm font-semibold text-slate-700 mb-2 flex items-center gap-2">
+                  <Tag className="w-4 h-4" />
+                  Category
+                </label>
+                <div className="flex gap-2">
+                  <Select
+                    value={formData.categoryId?.toString() || "none"}
+                    onValueChange={(value) => setFormData(p => ({ ...p, categoryId: value === "none" ? null : parseInt(value) }))}
+                  >
+                    <SelectTrigger className="flex-1">
+                      <SelectValue placeholder="Select a category" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">No category</SelectItem>
+                      {categories?.map((cat) => (
+                        <SelectItem key={cat.id} value={cat.id.toString()}>
+                          {cat.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <Dialog open={showCategoryDialog} onOpenChange={setShowCategoryDialog}>
+                    <DialogTrigger asChild>
+                      <Button variant="outline" size="icon">
+                        <Plus className="w-4 h-4" />
+                      </Button>
+                    </DialogTrigger>
+                    <DialogContent>
+                      <DialogHeader>
+                        <DialogTitle>Create New Category</DialogTitle>
+                      </DialogHeader>
+                      <div className="py-4">
+                        <Label htmlFor="new-category">Category Name</Label>
+                        <Input
+                          id="new-category"
+                          value={newCategoryName}
+                          onChange={(e) => setNewCategoryName(e.target.value)}
+                          placeholder="e.g., Tutorials, Vlogs"
+                          className="mt-2"
+                        />
+                      </div>
+                      <DialogFooter>
+                        <Button variant="outline" onClick={() => setShowCategoryDialog(false)}>
+                          Cancel
+                        </Button>
+                        <Button
+                          onClick={() => createCategoryMutation.mutate(newCategoryName)}
+                          disabled={!newCategoryName.trim() || createCategoryMutation.isPending}
+                        >
+                          {createCategoryMutation.isPending && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+                          Create
+                        </Button>
+                      </DialogFooter>
+                    </DialogContent>
+                  </Dialog>
+                </div>
+              </div>
+
+              {/* Hashtags */}
+              <div>
+                <label className="block text-sm font-semibold text-slate-700 mb-2 flex items-center gap-2">
+                  <Hash className="w-4 h-4" />
+                  Hashtags
+                </label>
+                <input
+                  value={formData.videoHashtags}
+                  onChange={(e) => setFormData(p => ({ ...p, videoHashtags: e.target.value }))}
+                  className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:border-primary focus:ring-4 focus:ring-primary/10 outline-none transition-all text-sm font-mono text-slate-600"
+                  placeholder="#marketing, #business, #tips"
+                />
+                <p className="text-xs text-slate-500 mt-1">Separate hashtags with commas</p>
               </div>
             </div>
           </section>

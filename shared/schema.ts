@@ -11,17 +11,53 @@ export * from "./models/cloud-connections";
 export * from "./models/video-ingest";
 export * from "./models/intel";
 
+// ============================================
+// VIDEO CATEGORIES (User-defined)
+// ============================================
+export const videoCategories = pgTable("video_categories", {
+  id: serial("id").primaryKey(),
+  userId: varchar("user_id").references(() => users.id).notNull(),
+  name: text("name").notNull(),
+  color: text("color").default("#6366f1"), // Default indigo color
+  isDefault: boolean("is_default").default(false), // System default categories
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
+export const insertVideoCategorySchema = createInsertSchema(videoCategories).omit({
+  id: true,
+  createdAt: true,
+});
+export type VideoCategory = typeof videoCategories.$inferSelect;
+export type InsertVideoCategory = z.infer<typeof insertVideoCategorySchema>;
+
+// Processing stage enum for inventory tracking
+export const processingStages = ["in_queue", "uploaded", "ready_to_publish", "published", "ready_for_clips"] as const;
+export type ProcessingStage = typeof processingStages[number];
+
 export const videos = pgTable("videos", {
   id: serial("id").primaryKey(),
   userId: varchar("user_id").references(() => users.id).notNull(),
   originalFilename: text("original_filename").notNull(),
   storagePath: text("storage_path").notNull(),
   status: text("status", { enum: ["uploading", "transcribing", "generating_metadata", "ready_to_edit", "publishing", "published", "failed"] }).default("uploading").notNull(),
-  
+
+  // Inventory tracking fields
+  processingStage: text("processing_stage", {
+    enum: ["in_queue", "uploaded", "ready_to_publish", "published", "ready_for_clips"]
+  }).default("in_queue"),
+  categoryId: integer("category_id").references(() => videoCategories.id),
+  sourceUrl: text("source_url"), // Original file location (Dropbox/GDrive path or URL)
+  sourceProvider: text("source_provider", {
+    enum: ["local", "dropbox", "google_drive", "onedrive", "s3", "url"]
+  }).default("local"),
+  videoHashtags: text("video_hashtags"), // Comma-separated hashtags for the main video
+  clipsGeneratedCount: integer("clips_generated_count").default(0), // Track number of clips made
+
   // AssemblyAI fields
   assemblyId: text("assembly_id"),
   transcript: text("transcript"), // SRT or raw text
   captions: jsonb("captions"), // Structured captions if needed, or just keep transcript
+  captionsExtractedAt: timestamp("captions_extracted_at"), // When captions were pulled
 
   // Metadata (AI generated / User edited)
   title: text("title"),
@@ -37,7 +73,7 @@ export const videos = pgTable("videos", {
   suggestedStartMs: integer("suggested_start_ms"), // AI-suggested content start time
   trimStartMs: integer("trim_start_ms"), // User-confirmed start time for trimming
   trimEndMs: integer("trim_end_ms"), // User-confirmed end time for trimming
-  
+
   // Clip fields (for viral clips extracted from parent videos)
   parentVideoId: integer("parent_video_id"), // Self-reference to parent video
   startSec: integer("start_sec"), // Clip start time in seconds
@@ -45,18 +81,19 @@ export const videos = pgTable("videos", {
   hashtags: text("hashtags"), // Comma-separated hashtags for the clip
   sentiment: text("sentiment"), // AI-detected sentiment (positive, negative, neutral, etc.)
   categories: text("categories"), // Comma-separated categories
-  
+
   // YouTube fields
   privacyStatus: text("privacy_status", { enum: ["public", "private", "unlisted"] }).default("private"),
   youtubeId: text("youtube_id"),
   youtubeUrl: text("youtube_url"),
-  
+  publishedAt: timestamp("published_at"), // When video was published to YouTube
+
   // Error tracking
   errorMessage: text("error_message"),
 
   // Confidentiality check fields
-  confidentialityStatus: text("confidentiality_status", { 
-    enum: ["pending", "checking", "clear", "flagged", "error"] 
+  confidentialityStatus: text("confidentiality_status", {
+    enum: ["pending", "checking", "clear", "flagged", "error"]
   }).default("pending"),
   lastConfidentialityCheckId: integer("last_confidentiality_check_id"),
 
