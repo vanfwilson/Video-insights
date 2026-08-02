@@ -1,0 +1,84 @@
+{
+  "name": "Video",
+  "type": "object",
+  "properties": {
+    "title": {
+      "type": "string",
+      "description": "Video title"
+    },
+    "description": {
+      "type": "string",
+      "description": "Full description with hashtags"
+    },
+    "file_url": {
+      "type": "string",
+      "description": "Video file URL from Base44 storage"
+    },
+    "thumbnail_url": {
+      "type": "string",
+      "description": "Thumbnail image URL"
+    },
+    "youtube_url": {
+      "type": "string",
+      "description": "Published YouTube URL"
+    },
+    "youtube_video_id": {
+      "type": "string",
+      "description": "YouTube video ID"
+    },
+    "youtube_visibility": {
+      "type": "string",
+      "enum": [
+        "public",
+        "unlisted",
+        "private"
+      ],
+      "default": "unlisted",
+      "description": "YouTube visibility setting"
+    },
+    "transcript_text": {
+      "type": "string",
+      "description": "Full transcript/captions in SRT format"
+    },
+    "transcript_embedding": {
+      "type": "string",
+      "format": "vector",
+      "description": "AI-generated vector embedding for semantic search"
+    },
+    "duration": {
+      "type": "number",
+      "description": "Duration in seconds"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "draft",
+        "ready_to_publish",
+        "published"
+      ],
+      "default": "draft",
+      "description": "Publishing status"
+    },
+    "confidentiality_notes": {
+      "type": "string",
+      "description": "AI-generated confidentiality analysis"
+    },
+    "topics": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Main topics covered"
+    },
+    "hashtags": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Hashtags for searchability"
+    }
+  },
+  "required": [
+    "title"
+  ]
+}

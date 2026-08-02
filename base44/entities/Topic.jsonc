@@ -1,0 +1,38 @@
+{
+  "name": "Topic",
+  "type": "object",
+  "properties": {
+    "name": {
+      "type": "string",
+      "description": "Topic name"
+    },
+    "description": {
+      "type": "string",
+      "description": "Topic description"
+    },
+    "keywords": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Keywords for search matching"
+    },
+    "video_count": {
+      "type": "number",
+      "default": 0,
+      "description": "Number of videos with this topic"
+    },
+    "clip_count": {
+      "type": "number",
+      "default": 0,
+      "description": "Number of clips with this topic"
+    },
+    "color": {
+      "type": "string",
+      "description": "Color code for UI display"
+    }
+  },
+  "required": [
+    "name"
+  ]
+}

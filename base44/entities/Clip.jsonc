@@ -1,0 +1,73 @@
+{
+  "name": "Clip",
+  "type": "object",
+  "properties": {
+    "video_id": {
+      "type": "string",
+      "description": "Reference to parent Video entity"
+    },
+    "title": {
+      "type": "string",
+      "description": "Clip title"
+    },
+    "description": {
+      "type": "string",
+      "description": "Clip description"
+    },
+    "hashtags": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Hashtags for the clip"
+    },
+    "start_time": {
+      "type": "number",
+      "description": "Start time in seconds"
+    },
+    "end_time": {
+      "type": "number",
+      "description": "End time in seconds"
+    },
+    "duration": {
+      "type": "number",
+      "description": "Duration in seconds"
+    },
+    "topics": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Topics covered in this clip"
+    },
+    "confidence_score": {
+      "type": "number",
+      "description": "AI confidence score (0-1)"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "suggested",
+        "approved",
+        "rejected",
+        "published"
+      ],
+      "default": "suggested",
+      "description": "Clip status"
+    },
+    "youtube_clip_url": {
+      "type": "string",
+      "description": "Published YouTube clip URL"
+    },
+    "thumbnail_url": {
+      "type": "string",
+      "description": "Custom thumbnail URL"
+    }
+  },
+  "required": [
+    "video_id",
+    "title",
+    "start_time",
+    "end_time"
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "name": "User",
+  "type": "object",
+  "properties": {
+    "app_role": {
+      "type": "string",
+      "enum": [
+        "admin",
+        "creator",
+        "search_user"
+      ],
+      "default": "search_user",
+      "description": "Application-specific role"
+    }
+  },
+  "required": []
+}
