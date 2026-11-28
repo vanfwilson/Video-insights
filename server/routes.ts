@@ -1723,50 +1723,152 @@ Respond with JSON only:
   });
 
   // ========== SEMANTIC SEARCH ROUTES ==========
-  
-  // Search videos using AI semantic analysis
+
+  // Import CouncilForge RAG service for semantic search
+  const councilforgeRagSearch = await import('./services/councilforgeRag').then(m => m.default);
+
+  // Search videos using CouncilForge RAG (pgvector) as primary source
+  // Falls back to local AI analysis if CouncilForge unavailable
   app.post("/api/search", isAuthenticated, async (req: any, res) => {
     const userId = getUserId(req);
     if (!userId) return res.status(401).json({ message: "Unauthorized" });
     try {
-      const { query, limit = 10 } = req.body;
+      const { query, limit = 10, useLocalFallback = false } = req.body;
       if (!query || typeof query !== 'string' || query.trim().length === 0) {
         return res.status(400).json({ message: "Query is required" });
       }
-      
-      // Get all videos with transcripts
+
+      // Try CouncilForge RAG first (pgvector semantic search)
+      if (!useLocalFallback && process.env.COUNCILFORGE_WEBHOOK_KEY) {
+        try {
+          const ragResult = await councilforgeRagSearch.searchYoutubeTranscripts(query.trim(), {
+            limit: limit * 2, // Get more results to filter
+          });
+
+          if (ragResult.length > 0) {
+            // Group chunks by video and calculate aggregate scores
+            const videoScores = new Map<string, {
+              chunks: typeof ragResult;
+              totalSimilarity: number;
+              youtubeId: string;
+            }>();
+
+            for (const chunk of ragResult) {
+              const videoId = chunk.youtube_video_id || chunk.video_id;
+              if (!videoId) continue;
+
+              const existing = videoScores.get(videoId);
+              if (existing) {
+                existing.chunks.push(chunk);
+                existing.totalSimilarity += chunk.similarity || 0;
+              } else {
+                videoScores.set(videoId, {
+                  chunks: [chunk],
+                  totalSimilarity: chunk.similarity || 0,
+                  youtubeId: chunk.youtube_video_id || '',
+                });
+              }
+            }
+
+            // Convert to results format, matching local video records if available
+            const results = await Promise.all(
+              Array.from(videoScores.entries()).map(async ([videoId, data]) => {
+                // Try to find matching local video by YouTube ID
+                let localVideo = null;
+                if (data.youtubeId) {
+                  const matches = await db.select().from(videos)
+                    .where(eq(videos.youtubeId, data.youtubeId))
+                    .limit(1);
+                  localVideo = matches[0] || null;
+                }
+
+                // Calculate relevance score (0-100) from similarity
+                const avgSimilarity = data.totalSimilarity / data.chunks.length;
+                const relevanceScore = Math.round(avgSimilarity * 100);
+
+                // Build relevant segments from chunks
+                const relevantSegments = data.chunks
+                  .filter(c => c.start_time !== undefined)
+                  .slice(0, 5)
+                  .map(c => ({
+                    startTime: c.start_time,
+                    endTime: c.end_time,
+                    reason: c.content.substring(0, 150) + '...',
+                  }));
+
+                return {
+                  videoId: localVideo?.id || 0,
+                  videoTitle: localVideo?.title || data.chunks[0]?.content?.split('\n')[0]?.substring(0, 50) || videoId,
+                  thumbnailUrl: localVideo?.thumbnailUrl || null,
+                  youtubeId: data.youtubeId || null,
+                  relevanceScore,
+                  matchSummary: `Found ${data.chunks.length} relevant segment(s) in this video.`,
+                  relevantSegments,
+                };
+              })
+            );
+
+            const validResults = results
+              .filter(r => r.relevanceScore > 20)
+              .sort((a, b) => b.relevanceScore - a.relevanceScore)
+              .slice(0, limit);
+
+            // Save search query
+            await storage.saveSearchQuery({
+              userId,
+              query: query.trim(),
+              results: validResults,
+              totalFound: validResults.length
+            });
+
+            return res.json({
+              success: true,
+              query: query.trim(),
+              results: validResults,
+              totalFound: validResults.length,
+              source: 'councilforge_rag',
+            });
+          }
+        } catch (ragError) {
+          console.error("CouncilForge RAG search failed, falling back to local:", ragError);
+          // Continue to local fallback
+        }
+      }
+
+      // Fallback: Local AI-based search
       const allVideos = await storage.getPublishedVideosWithTranscripts();
-      
+
       if (allVideos.length === 0) {
-        return res.json({ 
-          success: true, 
-          query: query.trim(), 
-          results: [], 
+        return res.json({
+          success: true,
+          query: query.trim(),
+          results: [],
           totalFound: 0,
-          message: "No videos with transcripts available for search"
+          message: "No videos with transcripts available for search",
+          source: 'local',
         });
       }
-      
-      // Score videos using AI
+
+      // Score videos using AI (expensive fallback)
       const scoredResults = await Promise.all(
         allVideos.map(async (video) => {
           try {
             const transcriptPreview = (video.transcript || '').substring(0, 3000);
-            
+
             const completion = await openaiClient.chat.completions.create({
               model: "gpt-4o",
               messages: [
-                { 
-                  role: "system", 
+                {
+                  role: "system",
                   content: `You are a video content analyzer. Rate how well this video answers the user's question. Return JSON with:
                   - relevanceScore: number 0-100 (how relevant is this video to the query)
                   - relevantSegments: array of {startTime: number (seconds), endTime: number (seconds), reason: string}
                   - matchSummary: string (brief explanation of why this video is or isn't relevant)`
                 },
-                { 
-                  role: "user", 
+                {
+                  role: "user",
                   content: `User Question: "${query}"
-                  
+
 Video Title: ${video.title || video.originalFilename}
 Video Transcript (excerpt):
 ${transcriptPreview}
@@ -1776,10 +1878,10 @@ Analyze this video's relevance to the user's question.`
               ],
               response_format: { type: "json_object" }
             });
-            
+
             const content = completion.choices[0].message.content;
             if (!content) throw new Error("No response from AI");
-            
+
             let analysis;
             try {
               analysis = JSON.parse(content);
@@ -1787,23 +1889,23 @@ Analyze this video's relevance to the user's question.`
               console.error(`Failed to parse AI response for video ${video.id}:`, content);
               return null;
             }
-            
-            const relevanceScore = Math.min(100, Math.max(0, 
+
+            const relevanceScore = Math.min(100, Math.max(0,
               typeof analysis.relevanceScore === 'number' ? analysis.relevanceScore :
               typeof analysis.relevance_score === 'number' ? analysis.relevance_score : 0
             ));
-            
+
             const matchSummary = analysis.matchSummary || analysis.summary || analysis.match_summary || '';
-            
+
             const rawSegments = analysis.relevantSegments || analysis.relevant_segments || [];
             const relevantSegments = Array.isArray(rawSegments) ? rawSegments.map((seg: any) => ({
-              startTime: typeof seg.startTime === 'number' ? seg.startTime : 
+              startTime: typeof seg.startTime === 'number' ? seg.startTime :
                          typeof seg.start_time === 'number' ? seg.start_time : 0,
-              endTime: typeof seg.endTime === 'number' ? seg.endTime : 
+              endTime: typeof seg.endTime === 'number' ? seg.endTime :
                        typeof seg.end_time === 'number' ? seg.end_time : 0,
               reason: seg.reason || ''
             })) : [];
-            
+
             return {
               videoId: video.id,
               videoTitle: video.title || video.originalFilename || 'Untitled',
@@ -1819,24 +1921,25 @@ Analyze this video's relevance to the user's question.`
           }
         })
       );
-      
+
       const validResults = scoredResults
         .filter((r): r is NonNullable<typeof r> => r !== null && r.relevanceScore > 20)
         .sort((a, b) => b.relevanceScore - a.relevanceScore)
         .slice(0, limit);
-      
+
       await storage.saveSearchQuery({
         userId,
         query: query.trim(),
         results: validResults,
         totalFound: validResults.length
       });
-      
+
       res.json({
         success: true,
         query: query.trim(),
         results: validResults,
-        totalFound: validResults.length
+        totalFound: validResults.length,
+        source: 'local_ai',
       });
       
     } catch (error: any) {
