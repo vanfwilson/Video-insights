@@ -2455,6 +2455,427 @@ Analyze this video's relevance to the user's question.`
     }
   });
 
+  // ===========================================
+  // ADMIN DASHBOARD INTEGRATION ROUTES
+  // ===========================================
+  // CORS-enabled endpoints for admin.aiautomationauthority.com
+
+  const ADMIN_DASHBOARD_ORIGINS = [
+    'https://admin.aiautomationauthority.com',
+    'https://videos.aiautomationauthority.com',
+    'http://localhost:8787', // Local Cloudflare Worker dev
+  ];
+
+  // CORS middleware for integration endpoints
+  const integrationCors = (req: any, res: any, next: any) => {
+    const origin = req.headers.origin;
+    if (ADMIN_DASHBOARD_ORIGINS.includes(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Admin-Token');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+    }
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    next();
+  };
+
+  // Admin token verification for integration endpoints
+  const verifyAdminToken = (req: any, res: any, next: any) => {
+    const adminToken = req.headers['x-admin-token'];
+    const expectedToken = process.env.ADMIN_INTEGRATION_TOKEN || process.env.VIDEO_PIPELINE_TOKEN;
+    if (!expectedToken || adminToken !== expectedToken) {
+      return res.status(401).json({ message: "Invalid admin token" });
+    }
+    next();
+  };
+
+  // Integration: Get all videos with inventory stats (for admin dashboard embedding)
+  app.get('/api/integration/inventory', integrationCors, verifyAdminToken, async (req, res) => {
+    try {
+      const companyId = req.query.company_id as string;
+      // For now, aggregate across all users - in production, filter by company
+      const allVideos = await db.select().from(videos).limit(100);
+
+      const stats = {
+        in_queue: 0,
+        uploaded: 0,
+        ready_to_publish: 0,
+        published: 0,
+        ready_for_clips: 0,
+      };
+
+      for (const video of allVideos) {
+        const stage = (video.processingStage || 'in_queue') as keyof typeof stats;
+        if (stats[stage] !== undefined) {
+          stats[stage]++;
+        }
+      }
+
+      res.json({
+        stats,
+        videos: allVideos.map(v => ({
+          id: v.id,
+          title: v.title || v.originalFilename,
+          status: v.status,
+          processingStage: v.processingStage,
+          youtubeId: v.youtubeId,
+          youtubeUrl: v.youtubeUrl,
+          thumbnailUrl: v.thumbnailUrl,
+          createdAt: v.createdAt,
+        })),
+        total: allVideos.length,
+      });
+    } catch (error: any) {
+      console.error("Integration inventory error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Integration: Semantic search API (for admin dashboard embedding)
+  app.post('/api/integration/search', integrationCors, verifyAdminToken, async (req, res) => {
+    try {
+      const { query, limit = 10 } = req.body;
+
+      if (!query) {
+        return res.status(400).json({ message: "Query is required" });
+      }
+
+      // Simple keyword search - in production, use AI semantic matching
+      const allVideos = await db.select().from(videos);
+      const queryLower = query.toLowerCase();
+
+      const results = allVideos
+        .filter(v => {
+          const searchText = [
+            v.title,
+            v.description,
+            v.transcript,
+            v.tags,
+          ].filter(Boolean).join(' ').toLowerCase();
+          return searchText.includes(queryLower);
+        })
+        .slice(0, limit)
+        .map(v => ({
+          videoId: v.id,
+          videoTitle: v.title || v.originalFilename,
+          thumbnailUrl: v.thumbnailUrl,
+          youtubeId: v.youtubeId,
+          relevanceScore: 1.0,
+          matchSummary: `Found "${query}" in video content`,
+        }));
+
+      res.json({ query, results, total: results.length });
+    } catch (error: any) {
+      console.error("Integration search error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // ===========================================
+  // VIDEO PIPELINE API INTEGRATION
+  // ===========================================
+  // Routes to interact with videos.aiautomationauthority.com
+
+  const videoPipelineService = await import('./services/videoPipeline').then(m => m.default);
+
+  // Create a job in the video pipeline
+  app.post('/api/pipeline/jobs', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const { videoId, youtubeUrl, title, company } = req.body;
+
+      // If videoId provided, get video details from our DB
+      let sourceUrl = youtubeUrl;
+      let jobTitle = title;
+
+      if (videoId) {
+        const video = await storage.getVideo(Number(videoId));
+        if (!video || video.userId !== userId) {
+          return res.status(404).json({ message: "Video not found" });
+        }
+        sourceUrl = video.youtubeUrl || video.sourceUrl;
+        jobTitle = jobTitle || video.title || video.originalFilename;
+      }
+
+      const job = await videoPipelineService.createJob({
+        title: jobTitle,
+        youtube_url: sourceUrl,
+        company: company || 'video-insights',
+        callback_url: `${req.protocol}://${req.get('host')}/api/pipeline/callback`,
+      });
+
+      // Update local video with pipeline job ID if we have one
+      if (videoId) {
+        await storage.updateVideo(Number(videoId), {
+          processingStage: videoPipelineService.mapPipelineStatusToProcessingStage(job.status),
+        });
+      }
+
+      res.json(job);
+    } catch (error: any) {
+      console.error("Pipeline job creation error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Get job status from pipeline
+  app.get('/api/pipeline/jobs/:jobId', isAuthenticated, async (req: any, res) => {
+    try {
+      const job = await videoPipelineService.getJob(req.params.jobId);
+      res.json(job);
+    } catch (error: any) {
+      console.error("Pipeline job fetch error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // List pipeline jobs
+  app.get('/api/pipeline/jobs', isAuthenticated, async (req: any, res) => {
+    try {
+      const status = req.query.status as string;
+      const jobs = await videoPipelineService.listJobs(status);
+      res.json(jobs);
+    } catch (error: any) {
+      console.error("Pipeline jobs list error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Trigger analysis on a pipeline job
+  app.post('/api/pipeline/jobs/:jobId/analyze', isAuthenticated, async (req: any, res) => {
+    try {
+      const result = await videoPipelineService.triggerAnalysis(req.params.jobId);
+      res.json(result);
+    } catch (error: any) {
+      console.error("Pipeline analysis error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Generate captions via pipeline
+  app.post('/api/pipeline/jobs/:jobId/captions', isAuthenticated, async (req: any, res) => {
+    try {
+      const { languages } = req.body;
+      const result = await videoPipelineService.generateCaptions(req.params.jobId, languages);
+      res.json(result);
+    } catch (error: any) {
+      console.error("Pipeline captions error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Pipeline callback (called by video-pipeline-api)
+  app.post('/api/pipeline/callback', async (req, res) => {
+    try {
+      const { job_id, status, event, data } = req.body;
+      console.log(`Pipeline callback: job=${job_id}, status=${status}, event=${event}`);
+
+      // Find local video linked to this pipeline job and update its stage
+      // This would require storing pipeline job IDs - for now just log
+
+      res.json({ received: true });
+    } catch (error: any) {
+      console.error("Pipeline callback error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // ===========================================
+  // YOUTUBE INVENTORY SYNC (Admin Dashboard D1 ↔ Video-insights PG)
+  // ===========================================
+
+  // Receive YouTube video inventory sync from admin dashboard
+  app.post('/api/sync/youtube-inventory', integrationCors, verifyAdminToken, async (req, res) => {
+    try {
+      const { videos: incomingVideos, company_id } = req.body;
+
+      if (!Array.isArray(incomingVideos)) {
+        return res.status(400).json({ message: "videos array is required" });
+      }
+
+      const synced = [];
+      for (const incoming of incomingVideos) {
+        // Check if we already have this video by YouTube ID
+        if (incoming.youtube_video_id) {
+          const existing = await db.select().from(videos)
+            .where(eq(videos.youtubeId, incoming.youtube_video_id))
+            .limit(1);
+
+          if (existing.length === 0) {
+            // Create new video from admin dashboard data
+            const newVideo = await storage.createVideo({
+              userId: 'system', // Will need proper user assignment
+              originalFilename: incoming.title || incoming.youtube_video_id,
+              storagePath: incoming.youtube_url || `youtube://${incoming.youtube_video_id}`,
+              sourceUrl: incoming.youtube_url,
+              sourceProvider: 'url',
+              youtubeId: incoming.youtube_video_id,
+              youtubeUrl: incoming.youtube_url,
+              title: incoming.title,
+              status: 'published',
+              processingStage: 'published',
+            });
+            synced.push({ action: 'created', youtube_id: incoming.youtube_video_id, local_id: newVideo.id });
+          } else {
+            synced.push({ action: 'exists', youtube_id: incoming.youtube_video_id, local_id: existing[0].id });
+          }
+        }
+      }
+
+      res.json({ synced, total: synced.length });
+    } catch (error: any) {
+      console.error("YouTube inventory sync error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Export inventory to admin dashboard format
+  app.get('/api/sync/export-inventory', integrationCors, verifyAdminToken, async (req, res) => {
+    try {
+      const allVideos = await db.select().from(videos).limit(500);
+
+      const exportData = allVideos.map(v => ({
+        local_id: v.id,
+        youtube_video_id: v.youtubeId,
+        youtube_url: v.youtubeUrl,
+        title: v.title || v.originalFilename,
+        description: v.description,
+        thumbnail_url: v.thumbnailUrl,
+        status: v.status,
+        processing_stage: v.processingStage,
+        transcript_available: !!v.transcript,
+        captions_extracted_at: v.captionsExtractedAt,
+        published_at: v.publishedAt,
+        created_at: v.createdAt,
+      }));
+
+      res.json({ videos: exportData, total: exportData.length });
+    } catch (error: any) {
+      console.error("Export inventory error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // ===========================================
+  // UNIFIED WEBHOOK ROUTES
+  // ===========================================
+  // Standardized n8n webhook endpoints
+
+  const N8N_WEBHOOK_BASE = process.env.N8N_WEBHOOK_BASE_URL || 'https://automation.aiautomationauthority.com/webhook';
+
+  // Unified webhook: Caption extraction complete
+  app.post('/api/webhooks/captions-complete', async (req, res) => {
+    try {
+      const { video_id, local_id, transcript_srt, captions_json, error } = req.body;
+      const videoId = local_id || video_id;
+
+      if (!videoId) {
+        return res.status(400).json({ message: "video_id or local_id required" });
+      }
+
+      const video = await storage.getVideo(Number(videoId));
+      if (!video) {
+        return res.status(404).json({ message: "Video not found" });
+      }
+
+      if (error) {
+        await storage.updateVideo(Number(videoId), {
+          status: 'failed',
+          errorMessage: error,
+        });
+        return res.json({ received: true, status: 'error' });
+      }
+
+      await storage.updateVideo(Number(videoId), {
+        transcript: transcript_srt,
+        captions: captions_json ? JSON.parse(captions_json) : null,
+        captionsExtractedAt: new Date(),
+        status: 'ready_to_edit',
+        processingStage: 'uploaded',
+      });
+
+      res.json({ received: true, status: 'success' });
+    } catch (error: any) {
+      console.error("Captions webhook error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Unified webhook: Video published to YouTube
+  app.post('/api/webhooks/youtube-published', async (req, res) => {
+    try {
+      const { video_id, local_id, youtube_id, youtube_url, error } = req.body;
+      const videoId = local_id || video_id;
+
+      if (!videoId) {
+        return res.status(400).json({ message: "video_id or local_id required" });
+      }
+
+      const video = await storage.getVideo(Number(videoId));
+      if (!video) {
+        return res.status(404).json({ message: "Video not found" });
+      }
+
+      if (error) {
+        await storage.updateVideo(Number(videoId), {
+          status: 'failed',
+          errorMessage: error,
+        });
+        return res.json({ received: true, status: 'error' });
+      }
+
+      await storage.updateVideo(Number(videoId), {
+        youtubeId: youtube_id,
+        youtubeUrl: youtube_url,
+        status: 'published',
+        processingStage: 'published',
+        publishedAt: new Date(),
+      });
+
+      res.json({ received: true, status: 'success' });
+    } catch (error: any) {
+      console.error("YouTube published webhook error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Unified webhook: Clips generated
+  app.post('/api/webhooks/clips-generated', async (req, res) => {
+    try {
+      const { video_id, local_id, clips_count, clips, error } = req.body;
+      const videoId = local_id || video_id;
+
+      if (!videoId) {
+        return res.status(400).json({ message: "video_id or local_id required" });
+      }
+
+      const video = await storage.getVideo(Number(videoId));
+      if (!video) {
+        return res.status(404).json({ message: "Video not found" });
+      }
+
+      if (error) {
+        await storage.updateVideo(Number(videoId), {
+          errorMessage: error,
+        });
+        return res.json({ received: true, status: 'error' });
+      }
+
+      await storage.updateVideo(Number(videoId), {
+        clipsGeneratedCount: clips_count || (clips?.length || 0),
+        processingStage: (clips_count || clips?.length) > 0 ? 'ready_for_clips' : video.processingStage,
+      });
+
+      res.json({ received: true, status: 'success' });
+    } catch (error: any) {
+      console.error("Clips webhook error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
   return httpServer;
 }
 
