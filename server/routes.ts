@@ -2876,6 +2876,163 @@ Analyze this video's relevance to the user's question.`
     }
   });
 
+  // ===========================================
+  // COUNCILFORGE RAG INTEGRATION
+  // ===========================================
+  // Semantic search over YouTube transcripts and KB content
+  // Uses CouncilForge pgvector on 72.x Docker
+
+  const councilforgeRag = await import('./services/councilforgeRag').then(m => m.default);
+
+  // Semantic search across CouncilForge RAG knowledge base
+  app.post('/api/rag/search', isAuthenticated, async (req: any, res) => {
+    try {
+      const { query, category, tags, sourceType, limit = 10 } = req.body;
+
+      if (!query) {
+        return res.status(400).json({ message: "Query is required" });
+      }
+
+      const result = await councilforgeRag.semanticSearch(query, {
+        companyId: 'threea', // Default to 3A company
+        category,
+        tags,
+        sourceType,
+        limit,
+      });
+
+      res.json(result);
+    } catch (error: any) {
+      console.error("RAG search error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Search specifically for YouTube video transcripts
+  app.post('/api/rag/youtube-search', isAuthenticated, async (req: any, res) => {
+    try {
+      const { query, youtubeVideoId, limit = 10 } = req.body;
+
+      if (!query) {
+        return res.status(400).json({ message: "Query is required" });
+      }
+
+      const chunks = await councilforgeRag.searchYoutubeTranscripts(query, {
+        youtubeVideoId,
+        limit,
+      });
+
+      res.json({ query, chunks, total: chunks.length });
+    } catch (error: any) {
+      console.error("YouTube RAG search error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Ask a question using RAG (AI-generated answer with citations)
+  app.post('/api/rag/ask', isAuthenticated, async (req: any, res) => {
+    try {
+      const { question, category, youtubeOnly = false } = req.body;
+
+      if (!question) {
+        return res.status(400).json({ message: "Question is required" });
+      }
+
+      const result = await councilforgeRag.askQuestion(question, {
+        category,
+        youtubeOnly,
+      });
+
+      res.json(result);
+    } catch (error: any) {
+      console.error("RAG ask error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // List YouTube videos indexed in CouncilForge
+  app.get('/api/rag/indexed-videos', isAuthenticated, async (req: any, res) => {
+    try {
+      const videos = await councilforgeRag.listIndexedYoutubeVideos();
+      res.json({ videos, total: videos.length });
+    } catch (error: any) {
+      console.error("List indexed videos error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Sync a video's transcript to CouncilForge KB
+  app.post('/api/rag/sync-video/:id', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+
+    try {
+      const videoId = Number(req.params.id);
+      const video = await storage.getVideo(videoId);
+
+      if (!video) {
+        return res.status(404).json({ message: "Video not found" });
+      }
+
+      if (video.userId !== userId) {
+        return res.status(403).json({ message: "Access denied" });
+      }
+
+      if (!video.transcript) {
+        return res.status(400).json({ message: "Video has no transcript to sync" });
+      }
+
+      // Get category name if exists
+      let categoryName: string | undefined;
+      if (video.categoryId) {
+        const categories = await storage.getVideoCategories(userId);
+        const cat = categories.find(c => c.id === video.categoryId);
+        categoryName = cat?.name;
+      }
+
+      const result = await councilforgeRag.syncVideoToCouncilForge({
+        id: video.id,
+        title: video.title || video.originalFilename,
+        transcript: video.transcript,
+        youtubeId: video.youtubeId || undefined,
+        youtubeUrl: video.youtubeUrl || undefined,
+        tags: video.videoHashtags || undefined,
+        categoryName,
+      });
+
+      res.json(result);
+    } catch (error: any) {
+      console.error("Sync video to RAG error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Integration endpoint: CouncilForge can push indexed video updates here
+  app.post('/api/rag/indexed-callback', integrationCors, verifyAdminToken, async (req, res) => {
+    try {
+      const { youtube_video_id, source_id, chunks_count, action } = req.body;
+
+      console.log(`RAG indexed callback: youtube_id=${youtube_video_id}, action=${action}, chunks=${chunks_count}`);
+
+      // If we have this video locally, update its metadata
+      if (youtube_video_id) {
+        const existing = await db.select().from(videos)
+          .where(eq(videos.youtubeId, youtube_video_id))
+          .limit(1);
+
+        if (existing.length > 0) {
+          // Video exists locally, could update sync status if we add that field
+          console.log(`Found local video ${existing[0].id} for indexed YouTube ${youtube_video_id}`);
+        }
+      }
+
+      res.json({ received: true });
+    } catch (error: any) {
+      console.error("RAG indexed callback error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
   return httpServer;
 }
 
