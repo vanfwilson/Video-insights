@@ -2278,12 +2278,13 @@ Analyze this video's relevance to the user's question.`
   // VIDEO INVENTORY ROUTES
   // ===========================================
 
-  // Get inventory statistics by processing stage
+  // Get inventory statistics by processing stage (filtered by company)
   app.get('/api/inventory/stats', isAuthenticated, async (req: any, res) => {
     const userId = getUserId(req);
     if (!userId) return res.status(401).json({ message: "Unauthorized" });
     try {
-      const stats = await storage.getInventoryStats(userId);
+      const companyId = req.query.company as string || 'patching';
+      const stats = await storage.getInventoryStats(userId, companyId);
       res.json(stats);
     } catch (error: any) {
       console.error("Error fetching inventory stats:", error);
@@ -2291,15 +2292,16 @@ Analyze this video's relevance to the user's question.`
     }
   });
 
-  // Get videos by processing stage
+  // Get videos by processing stage (filtered by company)
   app.get('/api/inventory/videos', isAuthenticated, async (req: any, res) => {
     const userId = getUserId(req);
     if (!userId) return res.status(401).json({ message: "Unauthorized" });
     try {
       const validStages = ['in_queue', 'uploaded', 'ready_to_publish', 'published', 'ready_for_clips'] as const;
       const stageParam = req.query.stage as string || 'in_queue';
+      const companyId = req.query.company as string || 'patching';
       const stage = validStages.includes(stageParam as any) ? stageParam as typeof validStages[number] : 'in_queue';
-      const videos = await storage.getVideosByProcessingStage(userId, stage);
+      const videos = await storage.getVideosByProcessingStage(userId, stage, companyId);
       res.json(videos);
     } catch (error: any) {
       console.error("Error fetching videos by stage:", error);
@@ -2312,7 +2314,7 @@ Analyze this video's relevance to the user's question.`
     const userId = getUserId(req);
     if (!userId) return res.status(401).json({ message: "Unauthorized" });
     try {
-      const { name, sourceUrl, sourceProvider, categoryId } = req.body;
+      const { name, sourceUrl, sourceProvider, categoryId, companyId } = req.body;
 
       if (!name || !sourceUrl) {
         return res.status(400).json({ message: "Name and source URL are required" });
@@ -2325,6 +2327,7 @@ Analyze this video's relevance to the user's question.`
         sourceUrl: sourceUrl,
         sourceProvider: sourceProvider || 'dropbox',
         categoryId: categoryId || null,
+        companyId: companyId || 'patching',
         status: 'uploading',
         processingStage: 'in_queue',
       });

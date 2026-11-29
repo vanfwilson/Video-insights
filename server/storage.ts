@@ -663,7 +663,7 @@ export class DatabaseStorage implements IStorage {
   // VIDEO INVENTORY OPERATIONS
   // ===========================================
 
-  async getInventoryStats(userId: string): Promise<{
+  async getInventoryStats(userId: string, companyId?: string): Promise<{
     in_queue: number;
     uploaded: number;
     ready_to_publish: number;
@@ -671,12 +671,17 @@ export class DatabaseStorage implements IStorage {
     ready_for_clips: number;
     total: number;
   }> {
+    const conditions = [eq(videos.userId, userId)];
+    if (companyId) {
+      conditions.push(eq(videos.companyId, companyId));
+    }
+
     const result = await db.select({
       processingStage: videos.processingStage,
       count: sql<number>`count(*)::int`
     })
     .from(videos)
-    .where(eq(videos.userId, userId))
+    .where(and(...conditions))
     .groupBy(videos.processingStage);
 
     const stats = {
@@ -699,12 +704,17 @@ export class DatabaseStorage implements IStorage {
     return stats;
   }
 
-  async getVideosByProcessingStage(userId: string, stage: 'in_queue' | 'uploaded' | 'ready_to_publish' | 'published' | 'ready_for_clips'): Promise<Video[]> {
+  async getVideosByProcessingStage(userId: string, stage: 'in_queue' | 'uploaded' | 'ready_to_publish' | 'published' | 'ready_for_clips', companyId?: string): Promise<Video[]> {
+    const conditions = [
+      eq(videos.userId, userId),
+      eq(videos.processingStage, stage)
+    ];
+    if (companyId) {
+      conditions.push(eq(videos.companyId, companyId));
+    }
+
     return db.select().from(videos)
-      .where(and(
-        eq(videos.userId, userId),
-        eq(videos.processingStage, stage)
-      ))
+      .where(and(...conditions))
       .orderBy(desc(videos.createdAt));
   }
 

@@ -105,12 +105,21 @@ const stageConfig: Record<ProcessingStage, { label: string; icon: React.ReactNod
   ready_for_clips: { label: "Ready for Clips", icon: <Scissors className="w-4 h-4" />, color: "text-purple-600", bgColor: "bg-purple-100" },
 };
 
+// Available companies (multi-tenant)
+const COMPANIES = [
+  { id: 'patching', name: 'Patching to Health' },
+  { id: 'globalr', name: 'Global Realtor' },
+  { id: 'threea', name: '3A Infrastructure' },
+  { id: 'truth', name: 'Truth & Health' },
+  { id: 'zoe', name: 'Zoe' },
+];
+
 // Hook: Fetch inventory stats
-function useInventoryStats() {
+function useInventoryStats(companyId: string) {
   return useQuery<InventoryStats>({
-    queryKey: ['/api/inventory/stats'],
+    queryKey: ['/api/inventory/stats', companyId],
     queryFn: async () => {
-      const res = await fetch('/api/inventory/stats', { credentials: 'include' });
+      const res = await fetch(`/api/inventory/stats?company=${companyId}`, { credentials: 'include' });
       if (!res.ok) throw new Error('Failed to fetch inventory stats');
       return res.json();
     },
@@ -118,11 +127,11 @@ function useInventoryStats() {
 }
 
 // Hook: Fetch videos by processing stage
-function useVideosByStage(stage: ProcessingStage) {
+function useVideosByStage(stage: ProcessingStage, companyId: string) {
   return useQuery<Video[]>({
-    queryKey: ['/api/inventory/videos', stage],
+    queryKey: ['/api/inventory/videos', stage, companyId],
     queryFn: async () => {
-      const res = await fetch(`/api/inventory/videos?stage=${stage}`, { credentials: 'include' });
+      const res = await fetch(`/api/inventory/videos?stage=${stage}&company=${companyId}`, { credentials: 'include' });
       if (!res.ok) throw new Error('Failed to fetch videos');
       return res.json();
     },
@@ -170,6 +179,7 @@ function useAddToInventory() {
       sourceUrl: string;
       sourceProvider: string;
       categoryId?: number;
+      companyId?: string;
     }) => {
       const res = await fetch('/api/inventory/add', {
         method: 'POST',
@@ -499,14 +509,15 @@ export default function VideoInventory() {
   const [, setLocation] = useLocation();
 
   const [activeTab, setActiveTab] = useState<ProcessingStage>('in_queue');
+  const [companyId, setCompanyId] = useState('patching');
   const [showFileBrowser, setShowFileBrowser] = useState(false);
   const [selectedVideos, setSelectedVideos] = useState<DropboxFile[]>([]);
   const [newCategoryName, setNewCategoryName] = useState('');
   const [showCategoryDialog, setShowCategoryDialog] = useState(false);
   const [extractingVideoId, setExtractingVideoId] = useState<number | null>(null);
 
-  const { data: stats, isLoading: statsLoading } = useInventoryStats();
-  const { data: videos, isLoading: videosLoading } = useVideosByStage(activeTab);
+  const { data: stats, isLoading: statsLoading } = useInventoryStats(companyId);
+  const { data: videos, isLoading: videosLoading } = useVideosByStage(activeTab, companyId);
   const { data: categories } = useVideoCategories();
 
   const addToInventoryMutation = useAddToInventory();
@@ -544,6 +555,7 @@ export default function VideoInventory() {
           name: video.name,
           sourceUrl: video.path,
           sourceProvider: 'dropbox',
+          companyId: companyId,
         });
       } catch (error) {
         console.error('Failed to add video:', video.name, error);
@@ -553,7 +565,7 @@ export default function VideoInventory() {
     setShowFileBrowser(false);
     toast({
       title: "Videos Added",
-      description: `${videos.length} video(s) added to inventory queue.`,
+      description: `${videos.length} video(s) added to ${COMPANIES.find(c => c.id === companyId)?.name || companyId} inventory.`,
     });
   };
 
@@ -609,6 +621,16 @@ export default function VideoInventory() {
                 {stats?.total || 0} videos total
               </p>
             </div>
+            <Select value={companyId} onValueChange={setCompanyId}>
+              <SelectTrigger className="w-[180px] ml-4">
+                <SelectValue placeholder="Select company" />
+              </SelectTrigger>
+              <SelectContent>
+                {COMPANIES.map(c => (
+                  <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
           <div className="flex items-center gap-3">
             <Button variant="outline" onClick={() => setShowFileBrowser(true)}>

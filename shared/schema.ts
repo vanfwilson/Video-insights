@@ -45,6 +45,7 @@ export const videos = pgTable("videos", {
   processingStage: text("processing_stage", {
     enum: ["in_queue", "uploaded", "ready_to_publish", "published", "ready_for_clips"]
   }).default("in_queue"),
+  companyId: text("company_id").default("patching"), // Multi-tenant: patching, globalr, threea, truth, zoe
   categoryId: integer("category_id").references(() => videoCategories.id),
   sourceUrl: text("source_url"), // Original file location (Dropbox/GDrive path or URL)
   sourceProvider: text("source_provider", {

@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS video_categories (
 
 -- Add new columns to videos table for inventory tracking
 ALTER TABLE videos ADD COLUMN IF NOT EXISTS processing_stage TEXT DEFAULT 'in_queue';
+ALTER TABLE videos ADD COLUMN IF NOT EXISTS company_id TEXT DEFAULT 'patching';
 ALTER TABLE videos ADD COLUMN IF NOT EXISTS category_id INTEGER REFERENCES video_categories(id);
 ALTER TABLE videos ADD COLUMN IF NOT EXISTS source_url TEXT;
 ALTER TABLE videos ADD COLUMN IF NOT EXISTS source_provider TEXT DEFAULT 'local';
@@ -24,6 +25,8 @@ ALTER TABLE videos ADD COLUMN IF NOT EXISTS published_at TIMESTAMP;
 -- Create indexes for common queries
 CREATE INDEX IF NOT EXISTS idx_videos_processing_stage ON videos(processing_stage);
 CREATE INDEX IF NOT EXISTS idx_videos_user_processing_stage ON videos(user_id, processing_stage);
+CREATE INDEX IF NOT EXISTS idx_videos_company_id ON videos(company_id);
+CREATE INDEX IF NOT EXISTS idx_videos_company_stage ON videos(company_id, processing_stage);
 CREATE INDEX IF NOT EXISTS idx_video_categories_user ON video_categories(user_id);
 
 -- Add constraint to ensure processing_stage has valid values
