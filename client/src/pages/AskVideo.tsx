@@ -4,6 +4,7 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Search, Loader2, Play, Clock, MessageCircle, X, ExternalLink } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 
@@ -35,8 +36,17 @@ interface Message {
   timestamp: Date;
 }
 
+const COMPANIES = [
+  { id: 'patching', name: 'Patching to Health' },
+  { id: 'globalr', name: 'Global Realtor' },
+  { id: 'threea', name: '3A Infrastructure' },
+  { id: 'truth', name: 'Truth & Health' },
+  { id: 'zoe', name: 'Zoe' },
+];
+
 export default function AskVideo() {
   const [query, setQuery] = useState("");
+  const [companyId, setCompanyId] = useState("patching");
   const [searching, setSearching] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [selectedVideo, setSelectedVideo] = useState<VideoChunk | null>(null);
@@ -82,7 +92,7 @@ export default function AskVideo() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
-        body: JSON.stringify({ query: userMessage.content, limit: 5 }),
+        body: JSON.stringify({ query: userMessage.content, companyId, limit: 5 }),
       });
 
       if (!response.ok) {
@@ -127,10 +137,22 @@ export default function AskVideo() {
       <div className="flex-1 flex flex-col max-w-4xl mx-auto p-4">
         <Card className="flex-1 flex flex-col shadow-lg">
           <CardHeader className="border-b bg-gradient-to-r from-blue-600 to-purple-600 text-white rounded-t-lg">
-            <CardTitle className="flex items-center gap-2">
-              <MessageCircle className="w-5 h-5" />
-              Ask a Video
-            </CardTitle>
+            <div className="flex items-center justify-between">
+              <CardTitle className="flex items-center gap-2">
+                <MessageCircle className="w-5 h-5" />
+                Ask a Video
+              </CardTitle>
+              <Select value={companyId} onValueChange={setCompanyId}>
+                <SelectTrigger className="w-[160px] bg-white/20 border-white/30 text-white">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {COMPANIES.map(c => (
+                    <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
             <p className="text-sm text-blue-100">
               Ask any question and I'll find the exact moment in a video that answers it
             </p>

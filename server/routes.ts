@@ -3166,14 +3166,14 @@ Analyze this video's relevance to the user's question.`
   // Semantic search across CouncilForge RAG knowledge base
   app.post('/api/rag/search', isAuthenticated, async (req: any, res) => {
     try {
-      const { query, category, tags, sourceType, limit = 10 } = req.body;
+      const { query, category, tags, sourceType, companyId, limit = 10 } = req.body;
 
       if (!query) {
         return res.status(400).json({ message: "Query is required" });
       }
 
       const result = await councilforgeRag.semanticSearch(query, {
-        companyId: 'threea', // Default to 3A company
+        companyId: companyId || 'patching',
         category,
         tags,
         sourceType,
@@ -3190,7 +3190,7 @@ Analyze this video's relevance to the user's question.`
   // Search specifically for YouTube video transcripts
   app.post('/api/rag/youtube-search', isAuthenticated, async (req: any, res) => {
     try {
-      const { query, youtubeVideoId, limit = 10 } = req.body;
+      const { query, youtubeVideoId, companyId, limit = 10 } = req.body;
 
       if (!query) {
         return res.status(400).json({ message: "Query is required" });
@@ -3198,10 +3198,11 @@ Analyze this video's relevance to the user's question.`
 
       const chunks = await councilforgeRag.searchYoutubeTranscripts(query, {
         youtubeVideoId,
+        companyId: companyId || 'patching',
         limit,
       });
 
-      res.json({ query, chunks, total: chunks.length });
+      res.json({ query, chunks, total: chunks.length, company_id: companyId || 'patching' });
     } catch (error: any) {
       console.error("YouTube RAG search error:", error);
       res.status(500).json({ message: error.message });
@@ -3211,7 +3212,7 @@ Analyze this video's relevance to the user's question.`
   // Ask a question using RAG (AI-generated answer with citations)
   app.post('/api/rag/ask', isAuthenticated, async (req: any, res) => {
     try {
-      const { question, category, youtubeOnly = false } = req.body;
+      const { question, category, companyId, youtubeOnly = false } = req.body;
 
       if (!question) {
         return res.status(400).json({ message: "Question is required" });
@@ -3219,10 +3220,11 @@ Analyze this video's relevance to the user's question.`
 
       const result = await councilforgeRag.askQuestion(question, {
         category,
+        companyId: companyId || 'patching',
         youtubeOnly,
       });
 
-      res.json(result);
+      res.json({ ...result, company_id: companyId || 'patching' });
     } catch (error: any) {
       console.error("RAG ask error:", error);
       res.status(500).json({ message: error.message });

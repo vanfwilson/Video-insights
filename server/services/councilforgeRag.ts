@@ -118,7 +118,7 @@ export async function semanticSearch(
     limit?: number;
   } = {}
 ): Promise<SemanticSearchResult> {
-  const { companyId = 'threea', category, tags, sourceType, limit = 10 } = options;
+  const { companyId = 'patching', category, tags, sourceType, limit = 10 } = options;
 
   try {
     const result = await chatbotRagRequest<any>('POST', '/api/search', {
@@ -274,7 +274,7 @@ export async function askQuestion(
   answer: string;
   sources: Array<{ title: string; url?: string; excerpt: string }>;
 }> {
-  const { companyId = 'threea', category, youtubeOnly } = options;
+  const { companyId = 'patching', category, youtubeOnly } = options;
 
   try {
     const result = await chatbotRagRequest<any>('POST', '/api/chat', {
