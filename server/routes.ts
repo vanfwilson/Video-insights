@@ -13,7 +13,7 @@ import path from "path";
 import axios from "axios";
 import { db } from "./db";
 import { videos, users, type UserRole } from "@shared/schema";
-import { eq } from "drizzle-orm";
+import { eq, and, lt, gte } from "drizzle-orm";
 import { exec } from "child_process";
 import { promisify } from "util";
 
@@ -2495,6 +2495,143 @@ Analyze this video's relevance to the user's question.`
     } catch (error: any) {
       console.error("Error bulk updating video stages:", error);
       res.status(500).json({ message: "Failed to bulk update video stages" });
+    }
+  });
+
+  // Auto-advance video to ready_to_publish when entering editor
+  app.post('/api/inventory/videos/:id/enter-editor', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const videoId = Number(req.params.id);
+      const video = await storage.getVideo(videoId);
+
+      if (!video || video.userId !== userId) {
+        return res.status(404).json({ message: "Video not found" });
+      }
+
+      // Auto-advance to ready_to_publish when entering editor
+      if (video.processingStage === 'uploaded' || video.processingStage === 'in_queue') {
+        const updated = await storage.updateVideo(videoId, {
+          processingStage: 'ready_to_publish',
+          status: 'ready_to_edit'
+        });
+        res.json({ transitioned: true, from: video.processingStage, to: 'ready_to_publish', video: updated });
+      } else {
+        res.json({ transitioned: false, currentStage: video.processingStage, video });
+      }
+    } catch (error: any) {
+      console.error("Error entering editor:", error);
+      res.status(500).json({ message: "Failed to enter editor" });
+    }
+  });
+
+  // Check and auto-advance videos to ready_for_clips (no clips after X days)
+  app.post('/api/inventory/check-stale-published', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const daysThreshold = Number(req.body.days) || 7;
+      const cutoffDate = new Date();
+      cutoffDate.setDate(cutoffDate.getDate() - daysThreshold);
+
+      // Find published videos older than threshold without clips
+      const staleVideos = await db.select().from(videos)
+        .where(and(
+          eq(videos.userId, userId),
+          eq(videos.processingStage, 'published'),
+          lt(videos.publishedAt, cutoffDate)
+        ));
+
+      const advanced = [];
+      for (const video of staleVideos) {
+        // Check if video has clips (you'd check a clips table here)
+        // For now, advance all stale published videos
+        await storage.updateVideo(video.id, { processingStage: 'ready_for_clips' });
+        advanced.push({ id: video.id, title: video.title });
+      }
+
+      res.json({ checked: staleVideos.length, advanced: advanced.length, videos: advanced });
+    } catch (error: any) {
+      console.error("Error checking stale published:", error);
+      res.status(500).json({ message: "Failed to check stale videos" });
+    }
+  });
+
+  // Dashboard metrics for video processing velocity
+  app.get('/api/inventory/metrics', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const days = Number(req.query.days) || 30;
+      const cutoffDate = new Date();
+      cutoffDate.setDate(cutoffDate.getDate() - days);
+
+      // Get all user videos within timeframe
+      const userVideos = await db.select().from(videos)
+        .where(and(
+          eq(videos.userId, userId),
+          gte(videos.createdAt, cutoffDate)
+        ));
+
+      // Calculate metrics
+      const totalVideos = userVideos.length;
+      const byStage: Record<string, number> = {
+        in_queue: 0,
+        uploaded: 0,
+        ready_to_publish: 0,
+        published: 0,
+        ready_for_clips: 0
+      };
+
+      const byStatus: Record<string, number> = {};
+      const dailyCounts: Record<string, number> = {};
+
+      for (const video of userVideos) {
+        // Count by stage
+        const stage = video.processingStage || 'in_queue';
+        byStage[stage] = (byStage[stage] || 0) + 1;
+
+        // Count by status
+        const status = video.status || 'unknown';
+        byStatus[status] = (byStatus[status] || 0) + 1;
+
+        // Daily creation counts
+        if (video.createdAt) {
+          const day = new Date(video.createdAt).toISOString().split('T')[0];
+          dailyCounts[day] = (dailyCounts[day] || 0) + 1;
+        }
+      }
+
+      // Calculate velocity (videos processed per day)
+      const publishedVideos = userVideos.filter(v => v.processingStage === 'published');
+      const avgProcessingTime = publishedVideos.length > 0
+        ? publishedVideos.reduce((sum, v) => {
+            if (v.publishedAt && v.createdAt) {
+              return sum + (new Date(v.publishedAt).getTime() - new Date(v.createdAt).getTime());
+            }
+            return sum;
+          }, 0) / publishedVideos.length / (1000 * 60 * 60 * 24) // Convert to days
+        : null;
+
+      res.json({
+        period: { days, from: cutoffDate.toISOString() },
+        totals: {
+          videos: totalVideos,
+          published: publishedVideos.length,
+          inProgress: totalVideos - publishedVideos.length
+        },
+        byStage,
+        byStatus,
+        dailyCounts,
+        velocity: {
+          avgProcessingDays: avgProcessingTime ? Math.round(avgProcessingTime * 10) / 10 : null,
+          publishedPerDay: days > 0 ? Math.round((publishedVideos.length / days) * 100) / 100 : 0
+        }
+      });
+    } catch (error: any) {
+      console.error("Error fetching metrics:", error);
+      res.status(500).json({ message: "Failed to fetch metrics" });
     }
   });
 
