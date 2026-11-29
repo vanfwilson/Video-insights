@@ -127,8 +127,10 @@ export async function importYoutubeTranscript(payload: {
   return apiRequest('POST', '/youtube/import-transcript', payload);
 }
 
-export function mapPipelineStatusToProcessingStage(pipelineStatus: string): string {
-  const mapping: Record<string, string> = {
+type ProcessingStage = 'in_queue' | 'uploaded' | 'ready_to_publish' | 'published' | 'ready_for_clips';
+
+export function mapPipelineStatusToProcessingStage(pipelineStatus: string): ProcessingStage {
+  const mapping: Record<string, ProcessingStage> = {
     'pending_download': 'in_queue',
     'downloading': 'in_queue',
     'transcribing': 'uploaded',

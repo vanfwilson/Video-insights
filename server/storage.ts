@@ -699,7 +699,7 @@ export class DatabaseStorage implements IStorage {
     return stats;
   }
 
-  async getVideosByProcessingStage(userId: string, stage: string): Promise<Video[]> {
+  async getVideosByProcessingStage(userId: string, stage: 'in_queue' | 'uploaded' | 'ready_to_publish' | 'published' | 'ready_for_clips'): Promise<Video[]> {
     return db.select().from(videos)
       .where(and(
         eq(videos.userId, userId),

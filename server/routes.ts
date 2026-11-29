@@ -2296,7 +2296,9 @@ Analyze this video's relevance to the user's question.`
     const userId = getUserId(req);
     if (!userId) return res.status(401).json({ message: "Unauthorized" });
     try {
-      const stage = req.query.stage as string || 'in_queue';
+      const validStages = ['in_queue', 'uploaded', 'ready_to_publish', 'published', 'ready_for_clips'] as const;
+      const stageParam = req.query.stage as string || 'in_queue';
+      const stage = validStages.includes(stageParam as any) ? stageParam as typeof validStages[number] : 'in_queue';
       const videos = await storage.getVideosByProcessingStage(userId, stage);
       res.json(videos);
     } catch (error: any) {
@@ -2459,6 +2461,40 @@ Analyze this video's relevance to the user's question.`
     } catch (error: any) {
       console.error("Error updating video stage:", error);
       res.status(500).json({ message: "Failed to update video stage" });
+    }
+  });
+
+  // Bulk update video processing stages
+  app.patch('/api/inventory/videos/bulk-stage', isAuthenticated, async (req: any, res) => {
+    const userId = getUserId(req);
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    try {
+      const { videoIds, stage } = req.body;
+
+      if (!Array.isArray(videoIds) || videoIds.length === 0) {
+        return res.status(400).json({ message: "videoIds array is required" });
+      }
+
+      const validStages = ['in_queue', 'uploaded', 'ready_to_publish', 'published', 'ready_for_clips'];
+      if (!validStages.includes(stage)) {
+        return res.status(400).json({ message: "Invalid processing stage" });
+      }
+
+      const results = await Promise.all(
+        videoIds.map(async (id: number) => {
+          const video = await storage.getVideo(id);
+          if (!video || video.userId !== userId) {
+            return { id, success: false, error: "Not found or access denied" };
+          }
+          await storage.updateVideo(id, { processingStage: stage });
+          return { id, success: true };
+        })
+      );
+
+      res.json({ updated: results.filter(r => r.success).length, results });
+    } catch (error: any) {
+      console.error("Error bulk updating video stages:", error);
+      res.status(500).json({ message: "Failed to bulk update video stages" });
     }
   });
 
