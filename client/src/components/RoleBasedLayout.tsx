@@ -74,7 +74,7 @@ const navItems: NavItem[] = [
   },
   {
     title: "Ask a Video",
-    url: "/search",
+    url: "/ask",
     icon: Search,
     roles: ["superadmin", "admin", "creative", "search"],
   },
@@ -243,7 +243,7 @@ export function canAccessRoute(role: UserRole | undefined, path: string): boolea
   }
   
   if (userRole === "search") {
-    return path === "/search";
+    return path === "/search" || path === "/ask";
   }
   
   if (userRole === "pickone") {
@@ -264,7 +264,7 @@ export function getDefaultRoute(role: UserRole | undefined): string {
   const userRole = role || "search";
   
   if (userRole === "search") {
-    return "/search";
+    return "/ask";
   }
   
   if (userRole === "pickone") {

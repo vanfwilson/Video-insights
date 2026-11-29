@@ -27,6 +27,7 @@ import SwotAnalysisPage from "@/pages/SwotAnalysisPage";
 import SemanticSearch from "@/pages/SemanticSearch";
 import ClipReview from "@/pages/ClipReview";
 import VideoWorkflow from "@/pages/VideoWorkflow";
+import AskVideo from "@/pages/AskVideo";
 
 type UserRole = "superadmin" | "admin" | "creative" | "search" | "pickone" | undefined;
 
@@ -127,6 +128,9 @@ function Router() {
         </Route>
         <Route path="/search">
           <RouteGuard component={SemanticSearch} path="/search" />
+        </Route>
+        <Route path="/ask">
+          <RouteGuard component={AskVideo} path="/ask" />
         </Route>
         <Route path="/leads">
           <RouteGuard component={Leads} path="/leads" />
