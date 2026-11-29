@@ -3229,13 +3229,49 @@ Analyze this video's relevance to the user's question.`
     }
   });
 
-  // List YouTube videos indexed in CouncilForge
+  // List YouTube videos indexed in CouncilForge (authenticated)
   app.get('/api/rag/indexed-videos', isAuthenticated, async (req: any, res) => {
     try {
-      const videos = await councilforgeRag.listIndexedYoutubeVideos();
-      res.json({ videos, total: videos.length });
+      const companyId = req.query.company as string || 'patching';
+      const videos = await councilforgeRag.listIndexedYoutubeVideos(companyId);
+      res.json({ videos, total: videos.length, company_id: companyId });
     } catch (error: any) {
       console.error("List indexed videos error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Integration endpoint: Video library for admin dashboard (CORS-enabled)
+  // Used by admin.aiautomationauthority.com/library/video
+  app.get('/api/integration/library/videos', integrationCors, verifyAdminToken, async (req, res) => {
+    try {
+      const companyId = req.query.company as string || 'patching';
+      const videos = await councilforgeRag.listIndexedYoutubeVideos(companyId);
+
+      // Transform to library format expected by admin dashboard
+      const libraryVideos = videos.map(v => ({
+        id: v.id,
+        source_id: v.id,
+        title: v.title || v.metadata?.title || 'Untitled',
+        youtube_url: v.source_url || v.metadata?.youtube_url,
+        youtube_video_id: v.metadata?.youtube_video_id,
+        thumbnail_url: v.metadata?.youtube_video_id
+          ? `https://img.youtube.com/vi/${v.metadata.youtube_video_id}/mqdefault.jpg`
+          : null,
+        source_type: v.source_type,
+        company_id: companyId,
+        created_at: v.created_at,
+        metadata: v.metadata,
+      }));
+
+      res.json({
+        videos: libraryVideos,
+        total: libraryVideos.length,
+        company_id: companyId,
+        source: 'councilforge'
+      });
+    } catch (error: any) {
+      console.error("Library videos error:", error);
       res.status(500).json({ message: error.message });
     }
   });
