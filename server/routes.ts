@@ -19,6 +19,14 @@ import { promisify } from "util";
 
 const execAsync = promisify(exec);
 
+// Helper to format seconds to MM:SS
+function formatSeconds(seconds?: number): string | null {
+  if (seconds === undefined || seconds === null) return null;
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.floor(seconds % 60);
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
 // Configure Multer
 const upload = multer({ 
   dest: 'uploads/',
@@ -3274,6 +3282,82 @@ Analyze this video's relevance to the user's question.`
       });
     } catch (error: any) {
       console.error("Library videos error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Integration endpoint: Ask a Video for admin dashboard (CORS-enabled)
+  // Used by admin.aiautomationauthority.com to embed Ask a Video with company context
+  app.post('/api/integration/ask-video', integrationCors, verifyAdminToken, async (req, res) => {
+    try {
+      const { query, company_id, limit = 5 } = req.body;
+      const companyId = company_id || 'patching';
+
+      if (!query) {
+        return res.status(400).json({ message: "Query is required" });
+      }
+
+      // Search YouTube transcripts filtered by company
+      const chunks = await councilforgeRag.searchYoutubeTranscripts(query, {
+        companyId,
+        limit,
+      });
+
+      // Transform to response format with video info
+      const results = chunks.map(chunk => ({
+        id: chunk.id,
+        content: chunk.content,
+        similarity: chunk.similarity,
+        video: {
+          youtube_video_id: chunk.youtube_video_id,
+          thumbnail_url: chunk.youtube_video_id
+            ? `https://img.youtube.com/vi/${chunk.youtube_video_id}/mqdefault.jpg`
+            : null,
+        },
+        timestamp: {
+          start_time: chunk.start_time,
+          end_time: chunk.end_time,
+          start_formatted: formatSeconds(chunk.start_time),
+          end_formatted: formatSeconds(chunk.end_time),
+        },
+      }));
+
+      res.json({
+        query,
+        company_id: companyId,
+        results,
+        total: results.length,
+      });
+    } catch (error: any) {
+      console.error("Ask video integration error:", error);
+      res.status(500).json({ message: error.message });
+    }
+  });
+
+  // Integration endpoint: AI-generated answer from videos (CORS-enabled)
+  // Returns an answer with video citations
+  app.post('/api/integration/ask-video/answer', integrationCors, verifyAdminToken, async (req, res) => {
+    try {
+      const { question, company_id, youtube_only = true } = req.body;
+      const companyId = company_id || 'patching';
+
+      if (!question) {
+        return res.status(400).json({ message: "Question is required" });
+      }
+
+      const result = await councilforgeRag.askQuestion(question, {
+        companyId,
+        youtubeOnly: youtube_only,
+      });
+
+      res.json({
+        question,
+        company_id: companyId,
+        answer: result.answer,
+        sources: result.sources,
+      });
+    } catch (error: any) {
+      console.error("Ask video answer error:", error);
       res.status(500).json({ message: error.message });
     }
   });
