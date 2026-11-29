@@ -29,7 +29,6 @@ import {
   Cloud,
   FolderInput,
   User,
-  Package,
 } from "lucide-react";
 
 type UserRole = "superadmin" | "admin" | "creative" | "search" | "pickone";
@@ -46,12 +45,6 @@ const navItems: NavItem[] = [
     title: "My Videos",
     url: "/",
     icon: Video,
-    roles: ["superadmin", "admin", "creative"],
-  },
-  {
-    title: "Video Inventory",
-    url: "/inventory",
-    icon: Package,
     roles: ["superadmin", "admin", "creative"],
   },
   {

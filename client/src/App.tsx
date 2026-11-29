@@ -15,7 +15,6 @@ import VideoEditor from "@/pages/VideoEditor";
 import Admin from "@/pages/Admin";
 import CloudStorage from "@/pages/CloudStorage";
 import VideoIngestProgress from "@/pages/VideoIngestProgress";
-import VideoInventory from "@/pages/VideoInventory";
 import WorkbookDashboard from "@/pages/WorkbookDashboard";
 import WorkbookCoreValue from "@/pages/WorkbookCoreValue";
 import WorkbookSWOT from "@/pages/WorkbookSWOT";
@@ -122,9 +121,6 @@ function Router() {
         </Route>
         <Route path="/import-progress">
           <RouteGuard component={VideoIngestProgress} path="/import-progress" />
-        </Route>
-        <Route path="/inventory">
-          <RouteGuard component={VideoInventory} path="/inventory" />
         </Route>
         <Route path="/search">
           <RouteGuard component={SemanticSearch} path="/search" />
