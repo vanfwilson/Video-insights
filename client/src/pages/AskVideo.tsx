@@ -46,12 +46,27 @@ const COMPANIES = [
 
 export default function AskVideo() {
   const [query, setQuery] = useState("");
-  const [companyId, setCompanyId] = useState("patching");
   const [searching, setSearching] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [selectedVideo, setSelectedVideo] = useState<VideoChunk | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const { toast } = useToast();
+
+  // Read companyId from URL params (e.g., ?companyid=patching)
+  const getCompanyFromUrl = () => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('companyid') || params.get('company') || 'patching';
+  };
+
+  const [companyId, setCompanyId] = useState(getCompanyFromUrl);
+
+  // Update URL when company changes
+  const handleCompanyChange = (newCompanyId: string) => {
+    setCompanyId(newCompanyId);
+    const url = new URL(window.location.href);
+    url.searchParams.set('companyid', newCompanyId);
+    window.history.replaceState({}, '', url.toString());
+  };
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -142,7 +157,7 @@ export default function AskVideo() {
                 <MessageCircle className="w-5 h-5" />
                 Ask a Video
               </CardTitle>
-              <Select value={companyId} onValueChange={setCompanyId}>
+              <Select value={companyId} onValueChange={handleCompanyChange}>
                 <SelectTrigger className="w-[160px] bg-white/20 border-white/30 text-white">
                   <SelectValue />
                 </SelectTrigger>
